@@ -4,6 +4,7 @@
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <stdexcept>
 #include <string>
 
 namespace {
@@ -79,11 +80,78 @@ void testGreeksMatchFiniteDifferences() {
     }
 }
 
-// The engine is randomly seeded. The standard error here is about 0.05, so 0.3
-// is roughly six standard errors and will not fail by chance.
+// The seed is fixed, but the C++ standard does not fix how normal numbers are
+// made from it, so Mac and Linux can give different prices for the same seed.
+// Tests therefore compare with exact prices and error bars, never saved digits.
 void testMonteCarloMatchesBlackScholes() {
-    checkNear(MonteCarloEngine(100000).price(ATM).premium,
-              BlackScholesEngine().price(ATM).premium, 0.3, "Monte Carlo call");
+    MonteCarloEngine mc(100000);
+    BlackScholesEngine bs;
+    for (bool isCall : {true, false}) {
+        for (double k : {80.0, 100.0, 120.0}) {
+            OptionParams p = ATM.withStrike(k);
+            p.isCall = isCall;
+            const Greeks g = mc.price(p);
+            checkNear(g.premium, bs.price(p).premium, 5.0 * g.standard_error,
+                      "Monte Carlo " + describe(p));
+        }
+    }
+}
+
+void testMonteCarloIsRepeatable() {
+    const Greeks a = MonteCarloEngine(10000, 7).price(ATM);
+    const Greeks b = MonteCarloEngine(10000, 7).price(ATM);
+    const Greeks c = MonteCarloEngine(10000, 8).price(ATM);
+    check(a.premium == b.premium && a.delta == b.delta && a.vega == b.vega,
+          "same seed gives identical results");
+    check(a.premium != c.premium, "different seeds give different results");
+}
+
+// Buying strikes K-1 and K+1 and selling two at K can never lose money, so it
+// must never have a negative price.
+void testMonteCarloChainHasNoFalseArbitrage() {
+    for (bool isCall : {true, false}) {
+        for (MonteCarloEngine::Seed seed = 1; seed <= 10; ++seed) {
+            MonteCarloEngine mc(10000, seed);
+            OptionParams p = ATM;
+            p.isCall = isCall;
+            auto chain = OptionChainGenerator(mc).generate(p, 10, 1.0);
+            for (std::size_t i = 1; i + 1 < chain.size(); ++i) {
+                double butterfly = chain[i - 1].greeks.premium - 2.0 * chain[i].greeks.premium +
+                                   chain[i + 1].greeks.premium;
+                check(butterfly >= -1e-9, "no arbitrage, seed " + std::to_string(seed) + " " +
+                                              describe(p.withStrike(chain[i].strike)));
+            }
+        }
+    }
+}
+
+void testMonteCarloErrorBar() {
+    // Four times the paths should halve the error.
+    const double few = MonteCarloEngine(25000).price(ATM).standard_error;
+    const double many = MonteCarloEngine(100000).price(ATM).standard_error;
+    checkNear(few / many, 2.0, 0.1, "error shrinks as 1/sqrt(N)");
+
+    // A 95% range should contain the exact price in about 190 of 200 runs. The
+    // limits are wide enough that a correct error bar will not fail by chance.
+    const double exact = BlackScholesEngine().price(ATM).premium;
+    int inside = 0;
+    for (MonteCarloEngine::Seed seed = 1; seed <= 200; ++seed) {
+        const Greeks g = MonteCarloEngine(5000, seed).price(ATM);
+        if (std::fabs(g.premium - exact) < 1.96 * g.standard_error) ++inside;
+    }
+    check(inside >= 175 && inside <= 199,
+          "95% range holds the exact price in " + std::to_string(inside) + " of 200 runs");
+
+    check(std::isnan(BlackScholesEngine().price(ATM).standard_error),
+          "exact price has no error bar");
+
+    bool threw = false;
+    try {
+        MonteCarloEngine tooFew(1);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    check(threw, "rejects fewer than 2 simulations");
 }
 
 // Price at a known volatility, then ask the solver to recover it.
@@ -159,6 +227,9 @@ int main() {
     testPutCallParity();
     testGreeksMatchFiniteDifferences();
     testMonteCarloMatchesBlackScholes();
+    testMonteCarloIsRepeatable();
+    testMonteCarloChainHasNoFalseArbitrage();
+    testMonteCarloErrorBar();
     testImpliedVolatilityRoundTrip();
     testImpliedVolatilityRejectsBadInput();
     testOptionChain();
