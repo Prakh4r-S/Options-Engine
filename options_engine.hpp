@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -38,6 +39,7 @@ struct OptionParams {
  
 struct Greeks {
     double premium            = std::nan("");
+    double standard_error     = std::nan(""); // of premium; NaN when the price is exact
     double delta              = std::nan("");
     double gamma              = std::nan("");
     double theta              = std::nan("");
@@ -114,10 +116,24 @@ public:
 };
  
 
+// ----------------------------------------------------------------------------
+// MonteCarloEngine — averages the discounted payoff over random final prices.
+// The random shocks depend only on the seed and the number of simulations, so:
+//   - the same engine and inputs always give the same result, and
+//   - every strike in a chain sees the same final prices. Each payoff is convex
+//     in the strike, so the simulated chain is convex too: no false arbitrage.
+// ----------------------------------------------------------------------------
 class MonteCarloEngine : public PricingEngine {
 public:
-    explicit MonteCarloEngine(int numSimulations = 100000)
-        : numSimulations_(numSimulations) {}
+    using Seed = std::mt19937::result_type;
+    static constexpr Seed DEFAULT_SEED = 42;
+ 
+    explicit MonteCarloEngine(int numSimulations = 100000, Seed seed = DEFAULT_SEED)
+        : numSimulations_(numSimulations), seed_(seed) {
+        if (numSimulations < 2) {
+            throw std::invalid_argument("MonteCarloEngine needs at least 2 simulations");
+        }
+    }
  
     Greeks price(const OptionParams& p) const override {
         Greeks g;
@@ -132,35 +148,37 @@ public:
  
         std::vector<double> z(numSimulations_);
         {
-            static thread_local std::mt19937 generator(std::random_device{}());
+            std::mt19937 generator(seed_);
             std::normal_distribution<double> dist(0.0, 1.0);
             for (auto& v : z) v = dist(generator);
         }
  
-        g.premium = simulateWithShocks(p, p.S0, z);
+        const Estimate base = simulateWithShocks(p, p.S0, z);
+        g.premium = base.mean;
+        g.standard_error = base.standardError;
  
         // Bump sizes chosen so results line up with the analytic Black-Scholes
         // convention: delta/gamma per $1 of spot, vega per 1.0 (100%) of vol,
         // rho per 1.0 (100%) of rate, theta per year.
         const double dS = std::max(p.S0 * 0.01, 0.01);
-        double upS  = simulateWithShocks(p, p.S0 + dS, z);
-        double dnS  = simulateWithShocks(p, p.S0 - dS, z);
+        double upS  = simulateWithShocks(p, p.S0 + dS, z).mean;
+        double dnS  = simulateWithShocks(p, p.S0 - dS, z).mean;
         g.delta = (upS - dnS) / (2 * dS);
         g.gamma = (upS - 2 * g.premium + dnS) / (dS * dS);
  
         const double dSigma = 0.01;
         OptionParams volUp = p; volUp.sigma += dSigma;
-        double vUp = simulateWithShocks(volUp, p.S0, z);
+        double vUp = simulateWithShocks(volUp, p.S0, z).mean;
         g.vega = (vUp - g.premium) / dSigma;
  
         const double dT = 1.0 / 365.2425;
         OptionParams tDn = p; tDn.T = std::max(p.T - dT, 1e-6);
-        double priceOneDayLater = simulateWithShocks(tDn, p.S0, z);
+        double priceOneDayLater = simulateWithShocks(tDn, p.S0, z).mean;
         g.theta = (priceOneDayLater - g.premium) / dT;
  
         const double dR = 0.0001;
         OptionParams rUp = p; rUp.r += dR;
-        double rUpPrice = simulateWithShocks(rUp, p.S0, z);
+        double rUpPrice = simulateWithShocks(rUp, p.S0, z).mean;
         g.rho = (rUpPrice - g.premium) / dR;
  
         g.implied_volatility = std::nan(""); // no closed form; use ImpliedVolatilitySolver
@@ -173,10 +191,17 @@ public:
     }
  
 private:
-    int numSimulations_;
+    struct Estimate {
+        double mean;
+        double standardError;
+    };
  
-    double simulateWithShocks(const OptionParams& p, double spot, const std::vector<double>& z) const {
+    int numSimulations_;
+    Seed seed_;
+ 
+    Estimate simulateWithShocks(const OptionParams& p, double spot, const std::vector<double>& z) const {
         double payoffSum = 0.0;
+        double payoffSquaredSum = 0.0;
         double drift = (p.r - 0.5 * p.sigma * p.sigma) * p.T;
         double diffusionCoeff = p.sigma * std::sqrt(p.T);
  
@@ -184,9 +209,15 @@ private:
             double ST = spot * std::exp(drift + diffusionCoeff * zi);
             double payoff = p.isCall ? std::max(ST - p.K, 0.0) : std::max(p.K - ST, 0.0);
             payoffSum += payoff;
+            payoffSquaredSum += payoff * payoff;
         }
-        double avgPayoff = payoffSum / static_cast<double>(z.size());
-        return std::exp(-p.r * p.T) * avgPayoff;
+        const double n = static_cast<double>(z.size());
+        const double avgPayoff = payoffSum / n;
+        // Sample variance of one payoff; the average of n of them has variance / n.
+        const double variance =
+            std::max(payoffSquaredSum - n * avgPayoff * avgPayoff, 0.0) / (n - 1.0);
+        const double df = std::exp(-p.r * p.T);
+        return {df * avgPayoff, df * std::sqrt(variance / n)};
     }
 };
  

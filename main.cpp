@@ -17,8 +17,11 @@ std::string fmt(double v, int prec = 4) {
 }
  
 void printGreeks(const Greeks& g) {
-    std::cout << "  Premium: " << fmt(g.premium)
-              << "  Delta: "   << fmt(g.delta)
+    std::cout << "  Premium: " << fmt(g.premium);
+    if (!std::isnan(g.standard_error)) {
+        std::cout << " +/- " << fmt(g.standard_error);
+    }
+    std::cout << "  Delta: "   << fmt(g.delta)
               << "  Gamma: "   << fmt(g.gamma)
               << "  Theta: "   << fmt(g.theta)
               << "  Vega: "    << fmt(g.vega)
