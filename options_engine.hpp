@@ -53,6 +53,9 @@ struct EuropeanOption {
 struct Market {
     double spot; // stock price today
     double rate; // risk-free interest rate per year
+    // Dividends paid per year as a fraction of the stock price, treated as a
+    // steady flow. Shareholders receive them; option holders do not.
+    double dividendYield = 0.0;
 };
  
 struct BlackScholesModel {
@@ -88,9 +91,13 @@ public:
     Greeks price(const EuropeanOption& option, const Market& market,
                  const BlackScholesModel& model) const override {
         // The usual names from the formula, so the maths below reads like the textbook.
-        const double S = market.spot, r = market.rate;
+        const double S = market.spot, r = market.rate, q = market.dividendYield;
         const double K = option.strike, T = option.expiry;
         const double sigma = model.volatility;
+        // Today's stock price without the dividends paid before expiry, which
+        // the option holder never receives.
+        const double dividendFactor = std::exp(-q * T);
+        const double Sq = S * dividendFactor;
  
         Greeks g;
         g.dte = static_cast<int>(std::round(T * 365.2425));
@@ -99,8 +106,8 @@ public:
         // Guard against expired options or zero volatility (log(S0/K)/sigma blows up otherwise)
         if (T <= 1e-8 || sigma <= 1e-8) {
             double df = std::exp(-r * T);
-            g.premium = option.isCall() ? std::max(S - K * df, 0.0)
-                                  : std::max(K * df - S, 0.0);
+            g.premium = option.isCall() ? std::max(Sq - K * df, 0.0)
+                                  : std::max(K * df - Sq, 0.0);
             g.delta = option.isCall() ? (S > K ? 1.0 : 0.0) : (S < K ? -1.0 : 0.0);
             g.gamma = g.theta = g.vega = g.rho = 0.0;
             g.implied_volatility = sigma;
@@ -108,7 +115,7 @@ public:
         }
  
         double sqrtT = std::sqrt(T);
-        double d1 = (std::log(S / K) + (r + 0.5 * sigma * sigma) * T) / (sigma * sqrtT);
+        double d1 = (std::log(S / K) + (r - q + 0.5 * sigma * sigma) * T) / (sigma * sqrtT);
         double d2 = d1 - sigma * sqrtT;
  
         double Nd1 = MathUtils::normCDF(d1);
@@ -116,23 +123,23 @@ public:
         double nd1 = MathUtils::normPDF(d1);
  
         if (option.isCall()) {
-            g.premium = S * Nd1 - K * std::exp(-r * T) * Nd2;
-            g.delta   = Nd1;
-            g.theta   = (-(S * nd1 * sigma) / (2 * sqrtT))
-                        - r * K * std::exp(-r * T) * Nd2;
+            g.premium = Sq * Nd1 - K * std::exp(-r * T) * Nd2;
+            g.delta   = dividendFactor * Nd1;
+            g.theta   = (-(Sq * nd1 * sigma) / (2 * sqrtT))
+                        - r * K * std::exp(-r * T) * Nd2 + q * Sq * Nd1;
             g.rho     = K * T * std::exp(-r * T) * Nd2;
         } else {
             double Nmd1 = MathUtils::normCDF(-d1);
             double Nmd2 = MathUtils::normCDF(-d2);
-            g.premium = K * std::exp(-r * T) * Nmd2 - S * Nmd1;
-            g.delta   = Nd1 - 1.0;
-            g.theta   = (-(S * nd1 * sigma) / (2 * sqrtT))
-                        + r * K * std::exp(-r * T) * Nmd2;
+            g.premium = K * std::exp(-r * T) * Nmd2 - Sq * Nmd1;
+            g.delta   = dividendFactor * (Nd1 - 1.0);
+            g.theta   = (-(Sq * nd1 * sigma) / (2 * sqrtT))
+                        + r * K * std::exp(-r * T) * Nmd2 - q * Sq * Nmd1;
             g.rho     = -K * T * std::exp(-r * T) * Nmd2;
         }
  
-        g.gamma = nd1 / (S * sigma * sqrtT);
-        g.vega  = S * nd1 * sqrtT;
+        g.gamma = dividendFactor * nd1 / (S * sigma * sqrtT);
+        g.vega  = Sq * nd1 * sqrtT;
         g.implied_volatility = sigma; // IV of the model's own theoretical price is trivially sigma
  
         return g;
@@ -233,7 +240,7 @@ private:
         const double sigma = model.volatility, T = option.expiry;
         double payoffSum = 0.0;
         double payoffSquaredSum = 0.0;
-        double drift = (market.rate - 0.5 * sigma * sigma) * T;
+        double drift = (market.rate - market.dividendYield - 0.5 * sigma * sigma) * T;
         double diffusionCoeff = sigma * std::sqrt(T);
  
         for (double zi : z) {
@@ -275,19 +282,20 @@ public:
     std::pair<double, bool> solve(double marketPrice, const EuropeanOption& option,
                                   const Market& market) const {
         const std::pair<double, bool> failed{std::nan(""), false};
-        const double S = market.spot, r = market.rate;
+        const double S = market.spot, r = market.rate, q = market.dividendYield;
         const double K = option.strike, T = option.expiry;
  
         if (!std::isfinite(marketPrice) || !std::isfinite(S) || !std::isfinite(K) ||
-            !std::isfinite(r) || !std::isfinite(T) ||
+            !std::isfinite(r) || !std::isfinite(q) || !std::isfinite(T) ||
             S <= 0.0 || K <= 0.0 || T <= 0.0) {
             return failed;
         }
  
         double df = std::exp(-r * T);
-        double minPrice = option.isCall() ? std::max(0.0, S - K * df)
-                                    : std::max(0.0, K * df - S);
-        double maxPrice = option.isCall() ? S : K * df;
+        double Sq = S * std::exp(-q * T); // stock price without future dividends
+        double minPrice = option.isCall() ? std::max(0.0, Sq - K * df)
+                                    : std::max(0.0, K * df - Sq);
+        double maxPrice = option.isCall() ? Sq : K * df;
  
         if (marketPrice <= minPrice + 1e-8 || marketPrice >= maxPrice - 1e-8) {
             return failed;

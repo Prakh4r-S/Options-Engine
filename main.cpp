@@ -61,5 +61,16 @@ int main() {
         printGreeks(row.greeks);
     }
  
+    std::cout << "\n-- Dividends lower a call and raise a put (Black-Scholes) --\n";
+    EuropeanOption put = option;
+    put.type = OptionType::Put;
+    for (double dividendYield : {0.0, 0.02, 0.05}) {
+        Market withDividend = market;
+        withDividend.dividendYield = dividendYield;
+        std::cout << "  Yield " << fmt(dividendYield * 100, 0) << "%:"
+                  << "  Call: " << fmt(bsEngine.price(option, withDividend, model).premium)
+                  << "  Put: "  << fmt(bsEngine.price(put, withDividend, model).premium) << "\n";
+    }
+ 
     return 0;
 }
