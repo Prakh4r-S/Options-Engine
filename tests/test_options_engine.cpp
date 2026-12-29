@@ -25,64 +25,100 @@ void checkNear(double actual, double expected, double tolerance, const std::stri
           what + ": got " + std::to_string(actual) + ", expected " + std::to_string(expected));
 }
 
-std::string describe(const EuropeanOption& option, const BlackScholesModel& model) {
+std::string describe(const EuropeanOption& option, const BlackScholesModel& model,
+                     const Market& market) {
     return std::string(option.isCall() ? "call" : "put") + " K=" + std::to_string(option.strike) +
-           " sigma=" + std::to_string(model.volatility) + " T=" + std::to_string(option.expiry);
+           " sigma=" + std::to_string(model.volatility) + " T=" + std::to_string(option.expiry) +
+           " q=" + std::to_string(market.dividendYield);
 }
 
 // One year at the money, used by most tests.
 const EuropeanOption CALL{100.0, 1.0, OptionType::Call};
 const EuropeanOption PUT{100.0, 1.0, OptionType::Put};
 const Market MARKET{100.0, 0.05};
+const Market DIVIDEND_MARKET{100.0, 0.05, 0.03}; // 3% dividend yield
 const BlackScholesModel MODEL{0.20};
 
 void testBlackScholesReferencePrices() {
     BlackScholesEngine bs;
     checkNear(bs.price(CALL, MARKET, MODEL).premium, 10.450584, 1e-6, "reference call");
     checkNear(bs.price(PUT, MARKET, MODEL).premium, 5.573526, 1e-6, "reference put");
+    // Computed separately by integrating the payoff over the final price.
+    checkNear(bs.price(CALL, DIVIDEND_MARKET, MODEL).premium, 8.652529, 1e-6, "dividend call");
+    checkNear(bs.price(PUT, DIVIDEND_MARKET, MODEL).premium, 6.730918, 1e-6, "dividend put");
 }
 
 void testPutCallParity() {
     BlackScholesEngine bs;
-    for (double k : {60.0, 90.0, 100.0, 110.0, 160.0}) {
-        const EuropeanOption call = CALL.withStrike(k);
-        const EuropeanOption put = PUT.withStrike(k);
-        checkNear(bs.price(call, MARKET, MODEL).premium - bs.price(put, MARKET, MODEL).premium,
-                  MARKET.spot - k * std::exp(-MARKET.rate * call.expiry), 1e-10,
-                  "parity " + describe(call, MODEL));
+    for (const Market& market : {MARKET, DIVIDEND_MARKET}) {
+        for (double k : {60.0, 90.0, 100.0, 110.0, 160.0}) {
+            const EuropeanOption call = CALL.withStrike(k);
+            const EuropeanOption put = PUT.withStrike(k);
+            checkNear(bs.price(call, market, MODEL).premium - bs.price(put, market, MODEL).premium,
+                      market.spot * std::exp(-market.dividendYield * call.expiry) -
+                          k * std::exp(-market.rate * call.expiry),
+                      1e-10, "parity " + describe(call, MODEL, market));
+        }
+    }
+}
+
+void testDividends() {
+    BlackScholesEngine bs;
+    MonteCarloEngine mc(10000);
+
+    // More dividends: a call loses value and a put gains value.
+    check(bs.price(CALL, DIVIDEND_MARKET, MODEL).premium < bs.price(CALL, MARKET, MODEL).premium,
+          "dividends lower a call");
+    check(bs.price(PUT, DIVIDEND_MARKET, MODEL).premium > bs.price(PUT, MARKET, MODEL).premium,
+          "dividends raise a put");
+
+    // When the yield equals the interest rate, the stock has no expected drift,
+    // so a call and a put struck at the spot price cost the same.
+    const Market balanced{100.0, 0.05, 0.05};
+    checkNear(bs.price(CALL, balanced, MODEL).premium, bs.price(PUT, balanced, MODEL).premium,
+              1e-10, "call equals put when yield equals rate");
+
+    // Paying a yield is the same as starting from a lower price without one.
+    const Market lowerSpot{100.0 * std::exp(-0.03), 0.05};
+    for (const EuropeanOption& option : {CALL, PUT}) {
+        checkNear(bs.price(option, DIVIDEND_MARKET, MODEL).premium,
+                  bs.price(option, lowerSpot, MODEL).premium, 1e-10, "Black-Scholes lower spot");
+        checkNear(mc.price(option, DIVIDEND_MARKET, MODEL).premium,
+                  mc.price(option, lowerSpot, MODEL).premium, 1e-9, "Monte Carlo lower spot");
     }
 }
 
 // Every Greek must match a central difference of the price itself.
 void testGreeksMatchFiniteDifferences() {
     BlackScholesEngine bs;
-    for (const EuropeanOption& base : {CALL, PUT}) {
-        for (double k : {80.0, 100.0, 120.0}) {
-            const EuropeanOption option = base.withStrike(k);
-            const Greeks g = bs.price(option, MARKET, MODEL);
-            const std::string name = describe(option, MODEL);
+    for (const Market& market : {MARKET, DIVIDEND_MARKET})
+        for (const EuropeanOption& base : {CALL, PUT}) {
+            for (double k : {80.0, 100.0, 120.0}) {
+                const EuropeanOption option = base.withStrike(k);
+                const Greeks g = bs.price(option, market, MODEL);
+                const std::string name = describe(option, MODEL, market);
 
-            // Price and delta with each input moved by a small step.
-            auto at = [&](double dSpot, double dRate, double dVol, double dExpiry) {
-                EuropeanOption o = option;
-                o.expiry += dExpiry;
-                return bs.price(o, {MARKET.spot + dSpot, MARKET.rate + dRate},
-                                {MODEL.volatility + dVol});
-            };
-            const double dS = 0.01, h = 1e-4;
+                // Price and delta with each input moved by a small step.
+                auto at = [&](double dSpot, double dRate, double dVol, double dExpiry) {
+                    EuropeanOption o = option;
+                    o.expiry += dExpiry;
+                    return bs.price(o, {market.spot + dSpot, market.rate + dRate, market.dividendYield},
+                                    {MODEL.volatility + dVol});
+                };
+                const double dS = 0.01, h = 1e-4;
 
-            checkNear(g.delta, (at(dS, 0, 0, 0).premium - at(-dS, 0, 0, 0).premium) / (2 * dS),
-                      1e-6, "delta " + name);
-            checkNear(g.gamma, (at(dS, 0, 0, 0).delta - at(-dS, 0, 0, 0).delta) / (2 * dS),
-                      1e-6, "gamma " + name);
-            checkNear(g.rho, (at(0, h, 0, 0).premium - at(0, -h, 0, 0).premium) / (2 * h),
-                      1e-4, "rho " + name);
-            checkNear(g.vega, (at(0, 0, h, 0).premium - at(0, 0, -h, 0).premium) / (2 * h),
-                      1e-4, "vega " + name);
-            checkNear(g.theta, -(at(0, 0, 0, h).premium - at(0, 0, 0, -h).premium) / (2 * h),
-                      1e-4, "theta " + name);
+                checkNear(g.delta, (at(dS, 0, 0, 0).premium - at(-dS, 0, 0, 0).premium) / (2 * dS),
+                          1e-6, "delta " + name);
+                checkNear(g.gamma, (at(dS, 0, 0, 0).delta - at(-dS, 0, 0, 0).delta) / (2 * dS),
+                          1e-6, "gamma " + name);
+                checkNear(g.rho, (at(0, h, 0, 0).premium - at(0, -h, 0, 0).premium) / (2 * h),
+                          1e-4, "rho " + name);
+                checkNear(g.vega, (at(0, 0, h, 0).premium - at(0, 0, -h, 0).premium) / (2 * h),
+                          1e-4, "vega " + name);
+                checkNear(g.theta, -(at(0, 0, 0, h).premium - at(0, 0, 0, -h).premium) / (2 * h),
+                          1e-4, "theta " + name);
+            }
         }
-    }
 }
 
 // The seed is fixed, but the C++ standard does not fix how normal numbers are
@@ -91,14 +127,15 @@ void testGreeksMatchFiniteDifferences() {
 void testMonteCarloMatchesBlackScholes() {
     MonteCarloEngine mc(100000);
     BlackScholesEngine bs;
-    for (const EuropeanOption& base : {CALL, PUT}) {
-        for (double k : {80.0, 100.0, 120.0}) {
-            const EuropeanOption option = base.withStrike(k);
-            const Greeks g = mc.price(option, MARKET, MODEL);
-            checkNear(g.premium, bs.price(option, MARKET, MODEL).premium, 5.0 * g.standard_error,
-                      "Monte Carlo " + describe(option, MODEL));
+    for (const Market& market : {MARKET, DIVIDEND_MARKET})
+        for (const EuropeanOption& base : {CALL, PUT}) {
+            for (double k : {80.0, 100.0, 120.0}) {
+                const EuropeanOption option = base.withStrike(k);
+                const Greeks g = mc.price(option, market, MODEL);
+                checkNear(g.premium, bs.price(option, market, MODEL).premium, 5.0 * g.standard_error,
+                          "Monte Carlo " + describe(option, MODEL, market));
+            }
         }
-    }
 }
 
 void testMonteCarloIsRepeatable() {
@@ -122,7 +159,7 @@ void testMonteCarloChainHasNoFalseArbitrage() {
                                    chain[i + 1].greeks.premium;
                 check(butterfly >= -1e-9,
                       "no arbitrage, seed " + std::to_string(seed) + " " +
-                          describe(option.withStrike(chain[i].strike), MODEL));
+                          describe(option.withStrike(chain[i].strike), MODEL, MARKET));
             }
         }
     }
@@ -163,31 +200,33 @@ void testImpliedVolatilityRoundTrip() {
     ImpliedVolatilitySolver solver;
     int solved = 0;
 
-    for (OptionType type : {OptionType::Call, OptionType::Put})
-        for (double k : {50.0, 60.0, 75.0, 85.0, 90.0, 95.0, 100.0, 105.0, 110.0, 125.0, 150.0, 200.0})
-            for (double sigma : {0.05, 0.10, 0.20, 0.40, 0.80, 1.50, 3.00})
-                for (double t : {2.0 / 365.0, 7.0 / 365.0, 30.0 / 365.0, 0.25, 1.0, 2.0}) {
-                    const EuropeanOption option{k, t, type};
-                    const BlackScholesModel model{sigma};
-                    const std::string name = describe(option, model);
-                    const bool isCall = option.isCall();
-                    const double price = bs.price(option, MARKET, model).premium;
-                    const double df = std::exp(-MARKET.rate * t);
-                    const double floor = std::max(isCall ? 100.0 - k * df : k * df - 100.0, 0.0);
-                    const double ceiling = isCall ? 100.0 : k * df;
+    for (const Market& market : {MARKET, DIVIDEND_MARKET})
+        for (OptionType type : {OptionType::Call, OptionType::Put})
+            for (double k : {50.0, 60.0, 75.0, 85.0, 90.0, 95.0, 100.0, 105.0, 110.0, 125.0, 150.0, 200.0})
+                for (double sigma : {0.05, 0.10, 0.20, 0.40, 0.80, 1.50, 3.00})
+                    for (double t : {2.0 / 365.0, 7.0 / 365.0, 30.0 / 365.0, 0.25, 1.0, 2.0}) {
+                        const EuropeanOption option{k, t, type};
+                        const BlackScholesModel model{sigma};
+                        const std::string name = describe(option, model, market);
+                        const bool isCall = option.isCall();
+                        const double price = bs.price(option, market, model).premium;
+                        const double df = std::exp(-market.rate * t);
+                        const double stock = market.spot * std::exp(-market.dividendYield * t);
+                        const double floor = std::max(isCall ? stock - k * df : k * df - stock, 0.0);
+                        const double ceiling = isCall ? stock : k * df;
 
-                    auto [iv, converged] = solver.solve(price, option, MARKET);
+                        auto [iv, converged] = solver.solve(price, option, market);
 
-                    if (price <= floor + 1e-8 || price >= ceiling - 1e-8) {
-                        // No time value left: the price says nothing about volatility.
-                        check(!converged && std::isnan(iv), "no time value " + name);
-                    } else {
-                        ++solved;
-                        check(converged, "converged " + name);
-                        checkNear(iv, sigma, 1e-5, "implied vol " + name);
+                        if (price <= floor + 1e-8 || price >= ceiling - 1e-8) {
+                            // No time value left: the price says nothing about volatility.
+                            check(!converged && std::isnan(iv), "no time value " + name);
+                        } else {
+                            ++solved;
+                            check(converged, "converged " + name);
+                            checkNear(iv, sigma, 1e-5, "implied vol " + name);
+                        }
                     }
-                }
-    check(solved > 700, "round trip covers enough solvable cases: " + std::to_string(solved));
+    check(solved > 1400, "round trip covers enough solvable cases: " + std::to_string(solved));
 }
 
 void testImpliedVolatilityRejectsBadInput() {
@@ -225,6 +264,7 @@ void testOptionChain() {
 int main() {
     testBlackScholesReferencePrices();
     testPutCallParity();
+    testDividends();
     testGreeksMatchFiniteDifferences();
     testMonteCarloMatchesBlackScholes();
     testMonteCarloIsRepeatable();
