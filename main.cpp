@@ -84,7 +84,7 @@ int main() {
               << fmt(geometricPrice.standardError) << "  (exact 5.9402)\n";
  
     std::cout << "\n-- The same Asian call with Metropolis (200000 sweeps) --\n";
-    MetropolisResult metropolis = MetropolisMonteCarlo().price(asian, market, model);
+    ChainResult metropolis = MetropolisMonteCarlo().price(asian, market, model);
     std::cout << "  Ordinary average:  " << fmt(metropolis.price.mean) << " +/- "
               << fmt(metropolis.price.standardError) << "\n"
               << "  Moves accepted: " << fmt(metropolis.acceptanceRate * 100, 0) << "%"
@@ -98,6 +98,15 @@ int main() {
               << fmt(heatBath.standardError) << "\n"
               << "  Autocorrelation time: " << fmt(heatBath.autocorrelationTime, 0)
               << " sweeps  Worth " << fmt(heatBath.effectiveSamples, 0)
+              << " independent paths\n";
+ 
+    std::cout << "\n-- The same Asian call with Hamiltonian Monte Carlo (200000 updates) --\n";
+    ChainResult hamiltonian = HamiltonianMonteCarlo().price(asian, market, model);
+    std::cout << "  Ordinary average:  " << fmt(hamiltonian.price.mean) << " +/- "
+              << fmt(hamiltonian.price.standardError) << "\n"
+              << "  Moves accepted: " << fmt(hamiltonian.acceptanceRate * 100, 0) << "%"
+              << "  Autocorrelation time: " << fmt(hamiltonian.price.autocorrelationTime, 1)
+              << " updates  Worth " << fmt(hamiltonian.price.effectiveSamples, 0)
               << " independent paths\n";
  
     return 0;
