@@ -150,6 +150,38 @@ public:
  
 
 // ----------------------------------------------------------------------------
+// The estimator: turns independent samples into an average and its standard
+// error. It knows nothing about options, so every simulation can use it.
+// ----------------------------------------------------------------------------
+struct Estimate {
+    double mean;
+    double standardError;
+};
+ 
+class SampleStatistics {
+public:
+    void add(double sample) {
+        ++count_;
+        sum_ += sample;
+        squaredSum_ += sample * sample;
+    }
+ 
+    // Needs at least 2 samples. Assumes the samples are independent.
+    Estimate estimate() const {
+        const double n = static_cast<double>(count_);
+        const double mean = sum_ / n;
+        // Sample variance of one sample; the average of n of them has variance / n.
+        const double variance = std::max(squaredSum_ - n * mean * mean, 0.0) / (n - 1.0);
+        return {mean, std::sqrt(variance / n)};
+    }
+ 
+private:
+    long long count_ = 0;
+    double sum_ = 0.0;
+    double squaredSum_ = 0.0;
+};
+ 
+// ----------------------------------------------------------------------------
 // MonteCarloEngine — averages the discounted payoff over random final prices.
 // The random shocks depend only on the seed and the number of simulations, so:
 //   - the same engine and inputs always give the same result, and
@@ -227,36 +259,142 @@ public:
     }
  
 private:
-    struct Estimate {
-        double mean;
-        double standardError;
-    };
- 
     int numSimulations_;
     Seed seed_;
  
     Estimate simulateWithShocks(const EuropeanOption& option, const Market& market,
                                 const BlackScholesModel& model, const std::vector<double>& z) const {
         const double sigma = model.volatility, T = option.expiry;
-        double payoffSum = 0.0;
-        double payoffSquaredSum = 0.0;
+        SampleStatistics payoffs;
         double drift = (market.rate - market.dividendYield - 0.5 * sigma * sigma) * T;
         double diffusionCoeff = sigma * std::sqrt(T);
  
         for (double zi : z) {
             double ST = market.spot * std::exp(drift + diffusionCoeff * zi);
-            double payoff = option.payoff(ST);
-            payoffSum += payoff;
-            payoffSquaredSum += payoff * payoff;
+            payoffs.add(option.payoff(ST));
         }
-        const double n = static_cast<double>(z.size());
-        const double avgPayoff = payoffSum / n;
-        // Sample variance of one payoff; the average of n of them has variance / n.
-        const double variance =
-            std::max(payoffSquaredSum - n * avgPayoff * avgPayoff, 0.0) / (n - 1.0);
+        const Estimate average = payoffs.estimate();
         const double df = std::exp(-market.rate * T);
-        return {df * avgPayoff, df * std::sqrt(variance / n)};
+        return {df * average.mean, df * average.standardError};
     }
+};
+ 
+// ----------------------------------------------------------------------------
+// Contracts that depend on the whole price path, not only the final price.
+// The path holds the stock price at equally spaced dates: path[0] is one step
+// from now and the last entry is at expiry.
+// ----------------------------------------------------------------------------
+class PathContract {
+public:
+    virtual ~PathContract() = default;
+    virtual double expiry() const = 0; // years from now
+    virtual int steps() const = 0;     // number of dates in the path
+    virtual double payoff(const std::vector<double>& path) const = 0;
+};
+ 
+enum class AverageType {
+    Arithmetic, // the usual contract; has no simple exact price
+    Geometric   // average of the logs; has an exact price, so it checks the paths
+};
+ 
+// Pays like a European option, but on the average price over the dates.
+class AsianOption : public PathContract {
+public:
+    AsianOption(double strike, double expiry, OptionType type, int averagingDates,
+                AverageType average = AverageType::Arithmetic)
+        : onAverage_{strike, expiry, type}, averagingDates_(averagingDates), average_(average) {}
+ 
+    double expiry() const override { return onAverage_.expiry; }
+    int steps() const override { return averagingDates_; }
+ 
+    double payoff(const std::vector<double>& path) const override {
+        double sum = 0.0;
+        if (average_ == AverageType::Arithmetic) {
+            for (double price : path) sum += price;
+            return onAverage_.payoff(sum / static_cast<double>(path.size()));
+        }
+        for (double price : path) sum += std::log(price);
+        return onAverage_.payoff(std::exp(sum / static_cast<double>(path.size())));
+    }
+ 
+private:
+    EuropeanOption onAverage_;
+    int averagingDates_;
+    AverageType average_;
+};
+ 
+// ----------------------------------------------------------------------------
+// PathSampler — draws independent price paths for the Black-Scholes model.
+// The log price is a random walk with drift, like a diffusing particle:
+//   x(i+1) = x(i) + (r - q - sigma^2 / 2) dt + sigma sqrt(dt) z(i)
+// With constant volatility this is exact at every date, however large dt is.
+// ----------------------------------------------------------------------------
+class PathSampler {
+public:
+    using Seed = std::mt19937::result_type;
+ 
+    PathSampler(const Market& market, const BlackScholesModel& model, double expiry, int steps,
+                Seed seed)
+        : spot_(market.spot), generator_(seed) {
+        if (!(market.spot > 0.0) || !(model.volatility >= 0.0) || !(expiry > 0.0) || steps < 1) {
+            throw std::invalid_argument(
+                "PathSampler needs spot > 0, volatility >= 0, expiry > 0 and at least 1 step");
+        }
+        const double dt = expiry / steps;
+        const double sigma = model.volatility;
+        drift_ = (market.rate - market.dividendYield - 0.5 * sigma * sigma) * dt;
+        diffusion_ = sigma * std::sqrt(dt);
+        path_.resize(static_cast<std::size_t>(steps));
+    }
+ 
+    // The returned path is overwritten by the next call.
+    const std::vector<double>& next() {
+        double x = 0.0; // log of (price / spot)
+        for (double& price : path_) {
+            x += drift_ + diffusion_ * normal_(generator_);
+            price = spot_ * std::exp(x);
+        }
+        return path_;
+    }
+ 
+private:
+    double spot_;
+    double drift_ = 0.0;
+    double diffusion_ = 0.0;
+    std::mt19937 generator_;
+    std::normal_distribution<double> normal_{0.0, 1.0};
+    std::vector<double> path_;
+};
+ 
+// ----------------------------------------------------------------------------
+// PathMonteCarlo — prices any PathContract by averaging its discounted payoff.
+// It never looks inside the contract, so a new contract needs no change here.
+// ----------------------------------------------------------------------------
+class PathMonteCarlo {
+public:
+    using Seed = PathSampler::Seed;
+ 
+    explicit PathMonteCarlo(int numPaths = 100000, Seed seed = MonteCarloEngine::DEFAULT_SEED)
+        : numPaths_(numPaths), seed_(seed) {
+        if (numPaths < 2) {
+            throw std::invalid_argument("PathMonteCarlo needs at least 2 paths");
+        }
+    }
+ 
+    Estimate price(const PathContract& contract, const Market& market,
+                   const BlackScholesModel& model) const {
+        PathSampler sampler(market, model, contract.expiry(), contract.steps(), seed_);
+        const double df = std::exp(-market.rate * contract.expiry());
+        SampleStatistics payoffs;
+        for (int i = 0; i < numPaths_; ++i) {
+            payoffs.add(df * contract.payoff(sampler.next()));
+        }
+        return payoffs.estimate();
+    }
+ 
+private:
+    int numPaths_;
+    Seed seed_;
 };
  
 // ----------------------------------------------------------------------------

@@ -6,6 +6,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -194,6 +195,125 @@ void testMonteCarloErrorBar() {
     check(threw, "rejects fewer than 2 simulations");
 }
 
+// A European option read from the last point of a path. It shows that a new
+// contract plugs in without changing the engine.
+class EuropeanOnPath : public PathContract {
+public:
+    EuropeanOnPath(const EuropeanOption& option, int steps) : option_(option), steps_(steps) {}
+    double expiry() const override { return option_.expiry; }
+    int steps() const override { return steps_; }
+    double payoff(const std::vector<double>& path) const override {
+        return option_.payoff(path.back());
+    }
+
+private:
+    EuropeanOption option_;
+    int steps_;
+};
+
+// The average of log prices is normally distributed, so the geometric Asian
+// option has an exact price. Dates are equally spaced and end at expiry.
+double exactGeometricAsian(const EuropeanOption& option, const Market& market,
+                           const BlackScholesModel& model, int dates) {
+    const double n = dates, T = option.expiry, sigma = model.volatility;
+    const double mean = std::log(market.spot) +
+                        (market.rate - market.dividendYield - 0.5 * sigma * sigma) * T *
+                            (n + 1.0) / (2.0 * n);
+    const double sd = sigma * std::sqrt(T * (n + 1.0) * (2.0 * n + 1.0) / (6.0 * n * n));
+    const double d2 = (mean - std::log(option.strike)) / sd;
+    const double d1 = d2 + sd;
+    const double sign = option.isCall() ? 1.0 : -1.0;
+    return std::exp(-market.rate * T) * sign *
+           (std::exp(mean + 0.5 * sd * sd) * MathUtils::normCDF(sign * d1) -
+            option.strike * MathUtils::normCDF(sign * d2));
+}
+
+void testAsianPayoff() {
+    const std::vector<double> path{90.0, 95.0, 120.0};
+    checkNear(AsianOption(100.0, 1.0, OptionType::Call, 3).payoff(path), 305.0 / 3.0 - 100.0, 1e-12,
+              "Asian call payoff");
+    checkNear(AsianOption(100.0, 1.0, OptionType::Put, 3).payoff(path), 0.0, 1e-12,
+              "Asian put payoff");
+    checkNear(AsianOption(100.0, 1.0, OptionType::Call, 3, AverageType::Geometric).payoff(path),
+              std::cbrt(90.0 * 95.0 * 120.0) - 100.0, 1e-9, "geometric Asian call payoff");
+    checkNear(EuropeanOnPath(CALL, 3).payoff(path), 20.0, 1e-12, "European payoff on a path");
+}
+
+void testPathMonteCarloMatchesExactPrices() {
+    PathMonteCarlo mc(100000);
+    BlackScholesEngine bs;
+    for (const Market& market : {MARKET, DIVIDEND_MARKET}) {
+        for (const EuropeanOption& base : {CALL, PUT}) {
+            for (double k : {90.0, 100.0, 110.0}) {
+                const EuropeanOption option = base.withStrike(k);
+                const std::string name = describe(option, MODEL, market);
+
+                const Estimate european = mc.price(EuropeanOnPath(option, 12), market, MODEL);
+                checkNear(european.mean, bs.price(option, market, MODEL).premium,
+                          5.0 * european.standardError, "European from paths " + name);
+
+                const AsianOption asian(k, option.expiry, option.type, 12, AverageType::Geometric);
+                const Estimate geometric = mc.price(asian, market, MODEL);
+                checkNear(geometric.mean, exactGeometricAsian(option, market, MODEL, 12),
+                          5.0 * geometric.standardError, "geometric Asian " + name);
+            }
+        }
+    }
+}
+
+void testAsianOptionProperties() {
+    PathMonteCarlo mc(20000);
+
+    // With one date the average is the final price, so it is a European option.
+    const Estimate oneDate = mc.price(AsianOption(100.0, 1.0, OptionType::Call, 1), MARKET, MODEL);
+    checkNear(oneDate.mean, MonteCarloEngine(20000).price(CALL, MARKET, MODEL).premium, 1e-9,
+              "one averaging date equals European");
+
+    // Averaging reduces the spread of outcomes, and so the price.
+    const Estimate monthly = mc.price(AsianOption(100.0, 1.0, OptionType::Call, 12), MARKET, MODEL);
+    check(monthly.mean < oneDate.mean, "Asian call is cheaper than European");
+
+    // An arithmetic average is never below the geometric one, on any path.
+    const Estimate geometric = mc.price(
+        AsianOption(100.0, 1.0, OptionType::Call, 12, AverageType::Geometric), MARKET, MODEL);
+    check(monthly.mean >= geometric.mean, "arithmetic call is worth at least the geometric one");
+
+    // Without volatility there is one path, so the price is known exactly.
+    double average = 0.0;
+    for (int i = 1; i <= 12; ++i) average += 100.0 * std::exp(0.05 * i / 12.0) / 12.0;
+    const Estimate certain =
+        mc.price(AsianOption(100.0, 1.0, OptionType::Call, 12), MARKET, {0.0});
+    checkNear(certain.mean, std::exp(-0.05) * (average - 100.0), 1e-9, "zero volatility price");
+    checkNear(certain.standardError, 0.0, 1e-6, "zero volatility has no error");
+
+    // Every strike sees the same paths, so there is no false arbitrage.
+    for (double k = 91.0; k < 110.0; k += 1.0) {
+        auto price = [&](double strike) {
+            return mc.price(AsianOption(strike, 1.0, OptionType::Call, 12), MARKET, MODEL).mean;
+        };
+        check(price(k - 1.0) - 2.0 * price(k) + price(k + 1.0) >= -1e-9,
+              "Asian chain has no arbitrage at K=" + std::to_string(k));
+    }
+}
+
+void testPathMonteCarloRejectsBadInput() {
+    auto rejects = [](const AsianOption& option, const Market& market,
+                      const BlackScholesModel& model, const std::string& what) {
+        bool threw = false;
+        try {
+            PathMonteCarlo(100).price(option, market, model);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        check(threw, "rejects " + what);
+    };
+    const AsianOption asian(100.0, 1.0, OptionType::Call, 12);
+    rejects(AsianOption(100.0, 1.0, OptionType::Call, 0), MARKET, MODEL, "no averaging dates");
+    rejects(AsianOption(100.0, 0.0, OptionType::Call, 12), MARKET, MODEL, "expired Asian option");
+    rejects(asian, {-100.0, 0.05}, MODEL, "negative spot in paths");
+    rejects(asian, MARKET, {-0.2}, "negative volatility in paths");
+}
+
 // Price at a known volatility, then ask the solver to recover it.
 void testImpliedVolatilityRoundTrip() {
     BlackScholesEngine bs;
@@ -270,6 +390,10 @@ int main() {
     testMonteCarloIsRepeatable();
     testMonteCarloChainHasNoFalseArbitrage();
     testMonteCarloErrorBar();
+    testAsianPayoff();
+    testPathMonteCarloMatchesExactPrices();
+    testAsianOptionProperties();
+    testPathMonteCarloRejectsBadInput();
     testImpliedVolatilityRoundTrip();
     testImpliedVolatilityRejectsBadInput();
     testOptionChain();

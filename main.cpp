@@ -72,5 +72,16 @@ int main() {
                   << "  Put: "  << fmt(bsEngine.price(put, withDividend, model).premium) << "\n";
     }
  
+    std::cout << "\n-- Asian call, average of 12 monthly prices (100000 paths) --\n";
+    PathMonteCarlo pathEngine(100000);
+    AsianOption asian(100.0, 1.0, OptionType::Call, 12);
+    AsianOption geometric(100.0, 1.0, OptionType::Call, 12, AverageType::Geometric);
+    Estimate asianPrice = pathEngine.price(asian, market, model);
+    Estimate geometricPrice = pathEngine.price(geometric, market, model);
+    std::cout << "  Ordinary average:  " << fmt(asianPrice.mean) << " +/- "
+              << fmt(asianPrice.standardError) << "\n";
+    std::cout << "  Geometric average: " << fmt(geometricPrice.mean) << " +/- "
+              << fmt(geometricPrice.standardError) << "  (exact 5.9402)\n";
+ 
     return 0;
 }
