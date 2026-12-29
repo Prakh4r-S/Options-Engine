@@ -4,6 +4,7 @@
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -314,6 +315,148 @@ void testPathMonteCarloRejectsBadInput() {
     rejects(asian, MARKET, {-0.2}, "negative volatility in paths");
 }
 
+// Each sample is rho times the last plus fresh noise, so the autocorrelation
+// time is known exactly: rho + rho^2 + ... = rho / (1 - rho).
+void testAutocorrelationTime() {
+    std::mt19937 generator(1);
+    std::normal_distribution<double> normal(0.0, 1.0);
+    for (double rho : {0.0, 0.5, 0.9}) {
+        CorrelatedSampleStatistics correlated;
+        SampleStatistics independent;
+        double x = 0.0;
+        for (int i = 0; i < 200000; ++i) {
+            x = rho * x + std::sqrt(1.0 - rho * rho) * normal(generator);
+            correlated.add(x);
+            independent.add(x);
+        }
+        const CorrelatedEstimate estimate = correlated.estimate();
+        const double tau = rho / (1.0 - rho);
+        const std::string name = " at rho=" + std::to_string(rho);
+        checkNear(estimate.autocorrelationTime, tau, 0.05 + 0.1 * tau, "autocorrelation time" + name);
+        checkNear(estimate.standardError / independent.estimate().standardError,
+                  std::sqrt(1.0 + 2.0 * tau), 0.05 + 0.05 * tau, "error bar inflation" + name);
+    }
+
+    CorrelatedSampleStatistics constant;
+    for (int i = 0; i < 10; ++i) constant.add(3.0);
+    check(constant.estimate().mean == 3.0 && constant.estimate().standardError == 0.0,
+          "identical samples have no error");
+
+    CorrelatedSampleStatistics trend; // memory longer than the whole run
+    for (int i = 0; i < 100; ++i) trend.add(i);
+    check(std::isnan(trend.estimate().standardError), "too short a run gives no error bar");
+}
+
+MetropolisSettings metropolisSettings(int sweeps, MetropolisPathSampler::Seed seed) {
+    MetropolisSettings settings;
+    settings.sweeps = sweeps;
+    settings.burnIn = 1000;
+    settings.seed = seed;
+    return settings;
+}
+
+void testMetropolisMatchesExactPrices() {
+    MetropolisMonteCarlo metropolis(metropolisSettings(100000, 1));
+    BlackScholesEngine bs;
+    const int dates = 4; // short paths, because Metropolis is slow on long ones
+    for (const Market& market : {MARKET, DIVIDEND_MARKET}) {
+        for (const EuropeanOption& option : {CALL, PUT}) {
+            const std::string name = describe(option, MODEL, market);
+
+            const CorrelatedEstimate european =
+                metropolis.price(EuropeanOnPath(option, dates), market, MODEL).price;
+            checkNear(european.mean, bs.price(option, market, MODEL).premium,
+                      5.0 * european.standardError, "Metropolis European " + name);
+            check(european.standardError < 0.5, "Metropolis error bar is useful " + name);
+
+            const AsianOption geometric(option.strike, option.expiry, option.type, dates,
+                                        AverageType::Geometric);
+            const CorrelatedEstimate asian = metropolis.price(geometric, market, MODEL).price;
+            checkNear(asian.mean, exactGeometricAsian(option, market, MODEL, dates),
+                      5.0 * asian.standardError, "Metropolis geometric Asian " + name);
+        }
+    }
+
+    // The ordinary Asian option has no exact price, so compare the two samplers.
+    const AsianOption asian(100.0, 1.0, OptionType::Call, dates);
+    const CorrelatedEstimate chain = metropolis.price(asian, MARKET, MODEL).price;
+    const Estimate direct = PathMonteCarlo(100000).price(asian, MARKET, MODEL);
+    checkNear(chain.mean, direct.mean, 5.0 * std::hypot(chain.standardError, direct.standardError),
+              "Metropolis and direct sampling agree");
+}
+
+// The spread of the paths themselves, not only of a payoff: each step must have
+// the right mean and variance, and steps must not influence each other.
+void testMetropolisPathDistribution() {
+    MetropolisPathSampler sampler(MARKET, MODEL, 1.0, 2, 2.5, 3);
+    for (int i = 0; i < 1000; ++i) sampler.next();
+    const int n = 400000;
+    double sum1 = 0.0, sum2 = 0.0, square1 = 0.0, square2 = 0.0, product = 0.0;
+    for (int i = 0; i < n; ++i) {
+        const std::vector<double>& path = sampler.next();
+        const double first = std::log(path[0] / MARKET.spot);
+        const double second = std::log(path[1] / path[0]);
+        sum1 += first;
+        sum2 += second;
+        square1 += first * first;
+        square2 += second * second;
+        product += first * second;
+    }
+    const double mean1 = sum1 / n, mean2 = sum2 / n;
+    checkNear(mean1, 0.015, 0.003, "first step mean");
+    checkNear(mean2, 0.015, 0.003, "second step mean");
+    checkNear(square1 / n - mean1 * mean1, 0.02, 0.0008, "first step variance");
+    checkNear(square2 / n - mean2 * mean2, 0.02, 0.0008, "second step variance");
+    checkNear(product / n - mean1 * mean2, 0.0, 0.0008, "steps are independent");
+}
+
+// The corrected 95% range should hold the exact price in most runs. The range
+// for independent samples is far too narrow, which is why the correction exists.
+void testMetropolisErrorBarIsHonest() {
+    const double exact = BlackScholesEngine().price(CALL, MARKET, MODEL).premium;
+    int corrected = 0, uncorrected = 0;
+    for (MetropolisPathSampler::Seed seed = 1; seed <= 100; ++seed) {
+        const CorrelatedEstimate g = MetropolisMonteCarlo(metropolisSettings(10000, seed))
+                                         .price(EuropeanOnPath(CALL, 4), MARKET, MODEL)
+                                         .price;
+        const double naive = g.standardError / std::sqrt(1.0 + 2.0 * g.autocorrelationTime);
+        if (std::fabs(g.mean - exact) < 1.96 * g.standardError) ++corrected;
+        if (std::fabs(g.mean - exact) < 1.96 * naive) ++uncorrected;
+    }
+    check(corrected >= 80, "corrected range holds the exact price in " +
+                               std::to_string(corrected) + " of 100 runs");
+    check(uncorrected <= 60, "uncorrected range holds the exact price in " +
+                                 std::to_string(uncorrected) + " of 100 runs");
+}
+
+void testMetropolisSettings() {
+    const AsianOption asian(100.0, 1.0, OptionType::Call, 4);
+    auto run = [&](double moveSize, MetropolisPathSampler::Seed seed) {
+        MetropolisSettings settings = metropolisSettings(20000, seed);
+        settings.moveSize = moveSize;
+        return MetropolisMonteCarlo(settings).price(asian, MARKET, MODEL);
+    };
+    check(run(2.5, 7).price.mean == run(2.5, 7).price.mean, "Metropolis repeats with the same seed");
+    check(run(2.5, 7).price.mean != run(2.5, 8).price.mean, "Metropolis differs with another seed");
+    check(run(0.2, 7).acceptanceRate > 0.9, "tiny moves are nearly always accepted");
+    check(run(20.0, 7).acceptanceRate < 0.1, "huge moves are nearly always rejected");
+
+    auto rejects = [&](int sweeps, double moveSize, double volatility, const std::string& what) {
+        bool threw = false;
+        try {
+            MetropolisSettings settings = metropolisSettings(sweeps, 1);
+            settings.moveSize = moveSize;
+            MetropolisMonteCarlo(settings).price(asian, MARKET, {volatility});
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        check(threw, "Metropolis rejects " + what);
+    };
+    rejects(1, 2.5, 0.2, "a single sweep");
+    rejects(100, 0.0, 0.2, "a zero move size");
+    rejects(100, 2.5, 0.0, "zero volatility");
+}
+
 // Price at a known volatility, then ask the solver to recover it.
 void testImpliedVolatilityRoundTrip() {
     BlackScholesEngine bs;
@@ -394,6 +537,11 @@ int main() {
     testPathMonteCarloMatchesExactPrices();
     testAsianOptionProperties();
     testPathMonteCarloRejectsBadInput();
+    testAutocorrelationTime();
+    testMetropolisMatchesExactPrices();
+    testMetropolisPathDistribution();
+    testMetropolisErrorBarIsHonest();
+    testMetropolisSettings();
     testImpliedVolatilityRoundTrip();
     testImpliedVolatilityRejectsBadInput();
     testOptionChain();
