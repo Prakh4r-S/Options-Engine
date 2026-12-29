@@ -22,19 +22,41 @@ public:
 };
  
 
-struct OptionParams {
-    double S0;      // spot price
-    double K;        // strike
-    double r;         // risk-free rate
-    double sigma;      // volatility
-    double T;            // time to maturity (years)
-    bool isCall;
+// ----------------------------------------------------------------------------
+// The three inputs to a price, split by who decides them:
+//   EuropeanOption    the contract, agreed in advance
+//   Market            what we observe
+//   BlackScholesModel what we assume
+// ----------------------------------------------------------------------------
+enum class OptionType { Call, Put };
  
-    OptionParams withStrike(double newK) const {
-        OptionParams p = *this;
-        p.K = newK;
-        return p;
+struct EuropeanOption {
+    double strike;
+    double expiry; // years from now
+    OptionType type;
+ 
+    bool isCall() const { return type == OptionType::Call; }
+ 
+    // What the holder receives if the option ends with the stock at finalPrice.
+    double payoff(double finalPrice) const {
+        return isCall() ? std::max(finalPrice - strike, 0.0)
+                        : std::max(strike - finalPrice, 0.0);
     }
+ 
+    EuropeanOption withStrike(double newStrike) const {
+        EuropeanOption option = *this;
+        option.strike = newStrike;
+        return option;
+    }
+};
+ 
+struct Market {
+    double spot; // stock price today
+    double rate; // risk-free interest rate per year
+};
+ 
+struct BlackScholesModel {
+    double volatility; // per square root of a year
 };
  
 struct Greeks {
@@ -55,59 +77,63 @@ struct Greeks {
 class PricingEngine {
 public:
     virtual ~PricingEngine() = default;
-    virtual Greeks price(const OptionParams& p) const = 0;
+    virtual Greeks price(const EuropeanOption& option, const Market& market,
+                         const BlackScholesModel& model) const = 0;
     virtual std::string name() const = 0;
 };
  
 
 class BlackScholesEngine : public PricingEngine {
 public:
-    Greeks price(const OptionParams& p) const override {
+    Greeks price(const EuropeanOption& option, const Market& market,
+                 const BlackScholesModel& model) const override {
+        // The usual names from the formula, so the maths below reads like the textbook.
+        const double S = market.spot, r = market.rate;
+        const double K = option.strike, T = option.expiry;
+        const double sigma = model.volatility;
+ 
         Greeks g;
-        g.dte = static_cast<int>(std::round(p.T * 365.2425));
+        g.dte = static_cast<int>(std::round(T * 365.2425));
+        g.intrinsic_value = option.payoff(S);
  
         // Guard against expired options or zero volatility (log(S0/K)/sigma blows up otherwise)
-        if (p.T <= 1e-8 || p.sigma <= 1e-8) {
-            double df = std::exp(-p.r * p.T);
-            g.premium = p.isCall ? std::max(p.S0 - p.K * df, 0.0)
-                                  : std::max(p.K * df - p.S0, 0.0);
-            g.intrinsic_value = p.isCall ? std::max(p.S0 - p.K, 0.0)
-                                          : std::max(p.K - p.S0, 0.0);
-            g.delta = p.isCall ? (p.S0 > p.K ? 1.0 : 0.0) : (p.S0 < p.K ? -1.0 : 0.0);
+        if (T <= 1e-8 || sigma <= 1e-8) {
+            double df = std::exp(-r * T);
+            g.premium = option.isCall() ? std::max(S - K * df, 0.0)
+                                  : std::max(K * df - S, 0.0);
+            g.delta = option.isCall() ? (S > K ? 1.0 : 0.0) : (S < K ? -1.0 : 0.0);
             g.gamma = g.theta = g.vega = g.rho = 0.0;
-            g.implied_volatility = p.sigma;
+            g.implied_volatility = sigma;
             return g;
         }
  
-        double sqrtT = std::sqrt(p.T);
-        double d1 = (std::log(p.S0 / p.K) + (p.r + 0.5 * p.sigma * p.sigma) * p.T) / (p.sigma * sqrtT);
-        double d2 = d1 - p.sigma * sqrtT;
+        double sqrtT = std::sqrt(T);
+        double d1 = (std::log(S / K) + (r + 0.5 * sigma * sigma) * T) / (sigma * sqrtT);
+        double d2 = d1 - sigma * sqrtT;
  
         double Nd1 = MathUtils::normCDF(d1);
         double Nd2 = MathUtils::normCDF(d2);
         double nd1 = MathUtils::normPDF(d1);
  
-        if (p.isCall) {
-            g.premium = p.S0 * Nd1 - p.K * std::exp(-p.r * p.T) * Nd2;
+        if (option.isCall()) {
+            g.premium = S * Nd1 - K * std::exp(-r * T) * Nd2;
             g.delta   = Nd1;
-            g.theta   = (-(p.S0 * nd1 * p.sigma) / (2 * sqrtT))
-                        - p.r * p.K * std::exp(-p.r * p.T) * Nd2;
-            g.rho     = p.K * p.T * std::exp(-p.r * p.T) * Nd2;
-            g.intrinsic_value = std::max(p.S0 - p.K, 0.0);
+            g.theta   = (-(S * nd1 * sigma) / (2 * sqrtT))
+                        - r * K * std::exp(-r * T) * Nd2;
+            g.rho     = K * T * std::exp(-r * T) * Nd2;
         } else {
             double Nmd1 = MathUtils::normCDF(-d1);
             double Nmd2 = MathUtils::normCDF(-d2);
-            g.premium = p.K * std::exp(-p.r * p.T) * Nmd2 - p.S0 * Nmd1;
+            g.premium = K * std::exp(-r * T) * Nmd2 - S * Nmd1;
             g.delta   = Nd1 - 1.0;
-            g.theta   = (-(p.S0 * nd1 * p.sigma) / (2 * sqrtT))
-                        + p.r * p.K * std::exp(-p.r * p.T) * Nmd2;
-            g.rho     = -p.K * p.T * std::exp(-p.r * p.T) * Nmd2;
-            g.intrinsic_value = std::max(p.K - p.S0, 0.0);
+            g.theta   = (-(S * nd1 * sigma) / (2 * sqrtT))
+                        + r * K * std::exp(-r * T) * Nmd2;
+            g.rho     = -K * T * std::exp(-r * T) * Nmd2;
         }
  
-        g.gamma = nd1 / (p.S0 * p.sigma * sqrtT);
-        g.vega  = p.S0 * nd1 * sqrtT;
-        g.implied_volatility = p.sigma; // IV of the model's own theoretical price is trivially sigma
+        g.gamma = nd1 / (S * sigma * sqrtT);
+        g.vega  = S * nd1 * sqrtT;
+        g.implied_volatility = sigma; // IV of the model's own theoretical price is trivially sigma
  
         return g;
     }
@@ -135,15 +161,15 @@ public:
         }
     }
  
-    Greeks price(const OptionParams& p) const override {
+    Greeks price(const EuropeanOption& option, const Market& market,
+                 const BlackScholesModel& model) const override {
         Greeks g;
-        g.dte = static_cast<int>(std::round(p.T * 365.2425));
-        g.intrinsic_value = p.isCall ? std::max(p.S0 - p.K, 0.0)
-                                      : std::max(p.K - p.S0, 0.0);
+        g.dte = static_cast<int>(std::round(option.expiry * 365.2425));
+        g.intrinsic_value = option.payoff(market.spot);
  
-        if (p.T <= 1e-8 || p.sigma <= 1e-8) {
+        if (option.expiry <= 1e-8 || model.volatility <= 1e-8) {
             BlackScholesEngine bs;
-            return bs.price(p);
+            return bs.price(option, market, model);
         }
  
         std::vector<double> z(numSimulations_);
@@ -153,32 +179,35 @@ public:
             for (auto& v : z) v = dist(generator);
         }
  
-        const Estimate base = simulateWithShocks(p, p.S0, z);
+        const Estimate base = simulateWithShocks(option, market, model, z);
         g.premium = base.mean;
         g.standard_error = base.standardError;
  
         // Bump sizes chosen so results line up with the analytic Black-Scholes
         // convention: delta/gamma per $1 of spot, vega per 1.0 (100%) of vol,
         // rho per 1.0 (100%) of rate, theta per year.
-        const double dS = std::max(p.S0 * 0.01, 0.01);
-        double upS  = simulateWithShocks(p, p.S0 + dS, z).mean;
-        double dnS  = simulateWithShocks(p, p.S0 - dS, z).mean;
+        const double dS = std::max(market.spot * 0.01, 0.01);
+        Market spotUp = market; spotUp.spot += dS;
+        Market spotDn = market; spotDn.spot -= dS;
+        double upS  = simulateWithShocks(option, spotUp, model, z).mean;
+        double dnS  = simulateWithShocks(option, spotDn, model, z).mean;
         g.delta = (upS - dnS) / (2 * dS);
         g.gamma = (upS - 2 * g.premium + dnS) / (dS * dS);
  
         const double dSigma = 0.01;
-        OptionParams volUp = p; volUp.sigma += dSigma;
-        double vUp = simulateWithShocks(volUp, p.S0, z).mean;
+        BlackScholesModel volUp = model; volUp.volatility += dSigma;
+        double vUp = simulateWithShocks(option, market, volUp, z).mean;
         g.vega = (vUp - g.premium) / dSigma;
  
         const double dT = 1.0 / 365.2425;
-        OptionParams tDn = p; tDn.T = std::max(p.T - dT, 1e-6);
-        double priceOneDayLater = simulateWithShocks(tDn, p.S0, z).mean;
+        EuropeanOption oneDayLess = option;
+        oneDayLess.expiry = std::max(option.expiry - dT, 1e-6);
+        double priceOneDayLater = simulateWithShocks(oneDayLess, market, model, z).mean;
         g.theta = (priceOneDayLater - g.premium) / dT;
  
         const double dR = 0.0001;
-        OptionParams rUp = p; rUp.r += dR;
-        double rUpPrice = simulateWithShocks(rUp, p.S0, z).mean;
+        Market rateUp = market; rateUp.rate += dR;
+        double rUpPrice = simulateWithShocks(option, rateUp, model, z).mean;
         g.rho = (rUpPrice - g.premium) / dR;
  
         g.implied_volatility = std::nan(""); // no closed form; use ImpliedVolatilitySolver
@@ -199,15 +228,17 @@ private:
     int numSimulations_;
     Seed seed_;
  
-    Estimate simulateWithShocks(const OptionParams& p, double spot, const std::vector<double>& z) const {
+    Estimate simulateWithShocks(const EuropeanOption& option, const Market& market,
+                                const BlackScholesModel& model, const std::vector<double>& z) const {
+        const double sigma = model.volatility, T = option.expiry;
         double payoffSum = 0.0;
         double payoffSquaredSum = 0.0;
-        double drift = (p.r - 0.5 * p.sigma * p.sigma) * p.T;
-        double diffusionCoeff = p.sigma * std::sqrt(p.T);
+        double drift = (market.rate - 0.5 * sigma * sigma) * T;
+        double diffusionCoeff = sigma * std::sqrt(T);
  
         for (double zi : z) {
-            double ST = spot * std::exp(drift + diffusionCoeff * zi);
-            double payoff = p.isCall ? std::max(ST - p.K, 0.0) : std::max(p.K - ST, 0.0);
+            double ST = market.spot * std::exp(drift + diffusionCoeff * zi);
+            double payoff = option.payoff(ST);
             payoffSum += payoff;
             payoffSquaredSum += payoff * payoff;
         }
@@ -216,7 +247,7 @@ private:
         // Sample variance of one payoff; the average of n of them has variance / n.
         const double variance =
             std::max(payoffSquaredSum - n * avgPayoff * avgPayoff, 0.0) / (n - 1.0);
-        const double df = std::exp(-p.r * p.T);
+        const double df = std::exp(-market.rate * T);
         return {df * avgPayoff, df * std::sqrt(variance / n)};
     }
 };
@@ -241,19 +272,22 @@ public:
     // Returns {impliedVol, converged}. impliedVol is NaN whenever converged is
     // false: the inputs are invalid, the price violates no-arbitrage bounds, or
     // the volatility lies outside [MIN_VOL, MAX_VOL].
-    std::pair<double, bool> solve(double marketPrice, OptionParams p) const {
+    std::pair<double, bool> solve(double marketPrice, const EuropeanOption& option,
+                                  const Market& market) const {
         const std::pair<double, bool> failed{std::nan(""), false};
+        const double S = market.spot, r = market.rate;
+        const double K = option.strike, T = option.expiry;
  
-        if (!std::isfinite(marketPrice) || !std::isfinite(p.S0) || !std::isfinite(p.K) ||
-            !std::isfinite(p.r) || !std::isfinite(p.T) ||
-            p.S0 <= 0.0 || p.K <= 0.0 || p.T <= 0.0) {
+        if (!std::isfinite(marketPrice) || !std::isfinite(S) || !std::isfinite(K) ||
+            !std::isfinite(r) || !std::isfinite(T) ||
+            S <= 0.0 || K <= 0.0 || T <= 0.0) {
             return failed;
         }
  
-        double df = std::exp(-p.r * p.T);
-        double minPrice = p.isCall ? std::max(0.0, p.S0 - p.K * df)
-                                    : std::max(0.0, p.K * df - p.S0);
-        double maxPrice = p.isCall ? p.S0 : p.K * df;
+        double df = std::exp(-r * T);
+        double minPrice = option.isCall() ? std::max(0.0, S - K * df)
+                                    : std::max(0.0, K * df - S);
+        double maxPrice = option.isCall() ? S : K * df;
  
         if (marketPrice <= minPrice + 1e-8 || marketPrice >= maxPrice - 1e-8) {
             return failed;
@@ -261,17 +295,14 @@ public:
  
         BlackScholesEngine bs;
         double lo = MIN_VOL, hi = MAX_VOL;
-        p.sigma = lo;
-        if (bs.price(p).premium > marketPrice) return failed;
-        p.sigma = hi;
-        if (bs.price(p).premium < marketPrice) return failed;
+        if (bs.price(option, market, {lo}).premium > marketPrice) return failed;
+        if (bs.price(option, market, {hi}).premium < marketPrice) return failed;
  
         double sigma = 0.20; // initial guess
         double previousStep = hi - lo;
  
         for (int i = 0; i < maxIterations_; ++i) {
-            p.sigma = sigma;
-            Greeks g = bs.price(p);
+            Greeks g = bs.price(option, market, {sigma});
             double diff = marketPrice - g.premium;
             if (diff == 0.0) return {sigma, true};
  
@@ -310,12 +341,14 @@ public:
         Greeks greeks;
     };
  
-    std::vector<Row> generate(const OptionParams& center, int strikesEachSide, double strikeStep) const {
+    std::vector<Row> generate(const EuropeanOption& center, const Market& market,
+                              const BlackScholesModel& model, int strikesEachSide,
+                              double strikeStep) const {
         std::vector<Row> chain;
         for (int i = -strikesEachSide; i <= strikesEachSide; ++i) {
-            double k = center.K + i * strikeStep;
+            double k = center.strike + i * strikeStep;
             if (k <= 0.0) continue; // skip non-positive strikes
-            chain.push_back({k, engine_.price(center.withStrike(k))});
+            chain.push_back({k, engine_.price(center.withStrike(k), market, model)});
         }
         return chain;
     }

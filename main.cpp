@@ -33,27 +33,29 @@ void printGreeks(const Greeks& g) {
 // Example usage of all four pieces — no menu, no interactivity.
 // ----------------------------------------------------------------------------
 int main() {
-    OptionParams p{100.0, 100.0, 0.05, 0.20, 1.0, true}; // S0, K, r, sigma, T, isCall
+    EuropeanOption    option{100.0, 1.0, OptionType::Call}; // strike, years to expiry, type
+    Market            market{100.0, 0.05};                  // spot, interest rate
+    BlackScholesModel model{0.20};                          // volatility
  
     BlackScholesEngine bsEngine;
     MonteCarloEngine   mcEngine(100000);
     ImpliedVolatilitySolver ivSolver;
  
     std::cout << "-- Black-Scholes --\n";
-    Greeks bs = bsEngine.price(p);
+    Greeks bs = bsEngine.price(option, market, model);
     printGreeks(bs);
  
     std::cout << "\n-- Monte Carlo --\n";
-    Greeks mc = mcEngine.price(p);
+    Greeks mc = mcEngine.price(option, market, model);
     printGreeks(mc);
  
     std::cout << "\n-- Implied volatility (given a market price of 10.45) --\n";
-    auto [iv, converged] = ivSolver.solve(10.45, p);
+    auto [iv, converged] = ivSolver.solve(10.45, option, market);
     std::cout << "  IV: " << fmt(iv * 100, 2) << "%  converged: " << (converged ? "yes" : "no") << "\n";
  
     std::cout << "\n-- Option chain (Black-Scholes) --\n";
     OptionChainGenerator chainGen(bsEngine);
-    auto chain = chainGen.generate(p, 5, 1.0);
+    auto chain = chainGen.generate(option, market, model, 5, 1.0);
     for (const auto& row : chain) {
         std::cout << "  Strike " << fmt(row.strike, 2) << ":";
         printGreeks(row.greeks);
