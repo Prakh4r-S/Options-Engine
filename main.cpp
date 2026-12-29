@@ -92,5 +92,13 @@ int main() {
               << " sweeps  Worth " << fmt(metropolis.price.effectiveSamples, 0)
               << " independent paths\n";
  
+    std::cout << "\n-- The same Asian call with heat bath (200000 sweeps) --\n";
+    CorrelatedEstimate heatBath = HeatBathMonteCarlo().price(asian, market, model);
+    std::cout << "  Ordinary average:  " << fmt(heatBath.mean) << " +/- "
+              << fmt(heatBath.standardError) << "\n"
+              << "  Autocorrelation time: " << fmt(heatBath.autocorrelationTime, 0)
+              << " sweeps  Worth " << fmt(heatBath.effectiveSamples, 0)
+              << " independent paths\n";
+ 
     return 0;
 }

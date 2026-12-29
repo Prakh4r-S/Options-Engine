@@ -338,8 +338,9 @@ void testAutocorrelationTime() {
     }
 
     CorrelatedSampleStatistics constant;
-    for (int i = 0; i < 10; ++i) constant.add(3.0);
-    check(constant.estimate().mean == 3.0 && constant.estimate().standardError == 0.0,
+    for (int i = 0; i < 10; ++i) constant.add(0.1); // 0.1 is not exact in binary
+    checkNear(constant.estimate().mean, 0.1, 1e-12, "mean of identical samples");
+    check(constant.estimate().standardError == 0.0,
           "identical samples have no error");
 
     CorrelatedSampleStatistics trend; // memory longer than the whole run
@@ -347,7 +348,7 @@ void testAutocorrelationTime() {
     check(std::isnan(trend.estimate().standardError), "too short a run gives no error bar");
 }
 
-MetropolisSettings metropolisSettings(int sweeps, MetropolisPathSampler::Seed seed) {
+MetropolisSettings chainSettings(int sweeps, MetropolisPathSampler::Seed seed) {
     MetropolisSettings settings;
     settings.sweeps = sweeps;
     settings.burnIn = 1000;
@@ -355,8 +356,9 @@ MetropolisSettings metropolisSettings(int sweeps, MetropolisPathSampler::Seed se
     return settings;
 }
 
-void testMetropolisMatchesExactPrices() {
-    MetropolisMonteCarlo metropolis(metropolisSettings(100000, 1));
+// price(contract, market) runs the Markov chain under test.
+template <typename Price>
+void checkChainMatchesExactPrices(const std::string& method, Price price) {
     BlackScholesEngine bs;
     const int dates = 4; // short paths, because Metropolis is slow on long ones
     for (const Market& market : {MARKET, DIVIDEND_MARKET}) {
@@ -364,31 +366,47 @@ void testMetropolisMatchesExactPrices() {
             const std::string name = describe(option, MODEL, market);
 
             const CorrelatedEstimate european =
-                metropolis.price(EuropeanOnPath(option, dates), market, MODEL).price;
+                price(EuropeanOnPath(option, dates), market);
             checkNear(european.mean, bs.price(option, market, MODEL).premium,
-                      5.0 * european.standardError, "Metropolis European " + name);
-            check(european.standardError < 0.5, "Metropolis error bar is useful " + name);
+                      5.0 * european.standardError, method + " European " + name);
+            check(european.standardError < 0.5, method + " error bar is useful " + name);
 
             const AsianOption geometric(option.strike, option.expiry, option.type, dates,
                                         AverageType::Geometric);
-            const CorrelatedEstimate asian = metropolis.price(geometric, market, MODEL).price;
+            const CorrelatedEstimate asian = price(geometric, market);
             checkNear(asian.mean, exactGeometricAsian(option, market, MODEL, dates),
-                      5.0 * asian.standardError, "Metropolis geometric Asian " + name);
+                      5.0 * asian.standardError, method + " geometric Asian " + name);
         }
     }
 
     // The ordinary Asian option has no exact price, so compare the two samplers.
     const AsianOption asian(100.0, 1.0, OptionType::Call, dates);
-    const CorrelatedEstimate chain = metropolis.price(asian, MARKET, MODEL).price;
+    const CorrelatedEstimate chain = price(asian, MARKET);
     const Estimate direct = PathMonteCarlo(100000).price(asian, MARKET, MODEL);
     checkNear(chain.mean, direct.mean, 5.0 * std::hypot(chain.standardError, direct.standardError),
-              "Metropolis and direct sampling agree");
+              method + " and direct sampling agree");
+}
+
+void testMetropolisMatchesExactPrices() {
+    const MetropolisMonteCarlo metropolis(chainSettings(100000, 1));
+    checkChainMatchesExactPrices("Metropolis",
+                                 [&](const PathContract& contract, const Market& market) {
+                                     return metropolis.price(contract, market, MODEL).price;
+                                 });
+}
+
+void testHeatBathMatchesExactPrices() {
+    const HeatBathMonteCarlo heatBath(chainSettings(100000, 1));
+    checkChainMatchesExactPrices("Heat bath",
+                                 [&](const PathContract& contract, const Market& market) {
+                                     return heatBath.price(contract, market, MODEL);
+                                 });
 }
 
 // The spread of the paths themselves, not only of a payoff: each step must have
 // the right mean and variance, and steps must not influence each other.
-void testMetropolisPathDistribution() {
-    MetropolisPathSampler sampler(MARKET, MODEL, 1.0, 2, 2.5, 3);
+template <typename Sampler>
+void checkPathDistribution(const std::string& method, Sampler sampler) {
     for (int i = 0; i < 1000; ++i) sampler.next();
     const int n = 400000;
     double sum1 = 0.0, sum2 = 0.0, square1 = 0.0, square2 = 0.0, product = 0.0;
@@ -403,11 +421,16 @@ void testMetropolisPathDistribution() {
         product += first * second;
     }
     const double mean1 = sum1 / n, mean2 = sum2 / n;
-    checkNear(mean1, 0.015, 0.003, "first step mean");
-    checkNear(mean2, 0.015, 0.003, "second step mean");
-    checkNear(square1 / n - mean1 * mean1, 0.02, 0.0008, "first step variance");
-    checkNear(square2 / n - mean2 * mean2, 0.02, 0.0008, "second step variance");
-    checkNear(product / n - mean1 * mean2, 0.0, 0.0008, "steps are independent");
+    checkNear(mean1, 0.015, 0.003, method + " first step mean");
+    checkNear(mean2, 0.015, 0.003, method + " second step mean");
+    checkNear(square1 / n - mean1 * mean1, 0.02, 0.0008, method + " first step variance");
+    checkNear(square2 / n - mean2 * mean2, 0.02, 0.0008, method + " second step variance");
+    checkNear(product / n - mean1 * mean2, 0.0, 0.0008, method + " steps are independent");
+}
+
+void testChainPathDistributions() {
+    checkPathDistribution("Metropolis", MetropolisPathSampler(MARKET, MODEL, 1.0, 2, 2.5, 3));
+    checkPathDistribution("Heat bath", HeatBathPathSampler(MARKET, MODEL, 1.0, 2, 3));
 }
 
 // The corrected 95% range should hold the exact price in most runs. The range
@@ -416,7 +439,7 @@ void testMetropolisErrorBarIsHonest() {
     const double exact = BlackScholesEngine().price(CALL, MARKET, MODEL).premium;
     int corrected = 0, uncorrected = 0;
     for (MetropolisPathSampler::Seed seed = 1; seed <= 100; ++seed) {
-        const CorrelatedEstimate g = MetropolisMonteCarlo(metropolisSettings(10000, seed))
+        const CorrelatedEstimate g = MetropolisMonteCarlo(chainSettings(10000, seed))
                                          .price(EuropeanOnPath(CALL, 4), MARKET, MODEL)
                                          .price;
         const double naive = g.standardError / std::sqrt(1.0 + 2.0 * g.autocorrelationTime);
@@ -432,7 +455,7 @@ void testMetropolisErrorBarIsHonest() {
 void testMetropolisSettings() {
     const AsianOption asian(100.0, 1.0, OptionType::Call, 4);
     auto run = [&](double moveSize, MetropolisPathSampler::Seed seed) {
-        MetropolisSettings settings = metropolisSettings(20000, seed);
+        MetropolisSettings settings = chainSettings(20000, seed);
         settings.moveSize = moveSize;
         return MetropolisMonteCarlo(settings).price(asian, MARKET, MODEL);
     };
@@ -444,7 +467,7 @@ void testMetropolisSettings() {
     auto rejects = [&](int sweeps, double moveSize, double volatility, const std::string& what) {
         bool threw = false;
         try {
-            MetropolisSettings settings = metropolisSettings(sweeps, 1);
+            MetropolisSettings settings = chainSettings(sweeps, 1);
             settings.moveSize = moveSize;
             MetropolisMonteCarlo(settings).price(asian, MARKET, {volatility});
         } catch (const std::invalid_argument&) {
@@ -455,6 +478,41 @@ void testMetropolisSettings() {
     rejects(1, 2.5, 0.2, "a single sweep");
     rejects(100, 0.0, 0.2, "a zero move size");
     rejects(100, 2.5, 0.0, "zero volatility");
+}
+
+// The reason to use heat bath: it forgets where it was in far fewer sweeps.
+void testHeatBathForgetsFaster() {
+    const AsianOption asian(100.0, 1.0, OptionType::Call, 12);
+    const ChainSettings settings; // the defaults, as in main.cpp
+    const CorrelatedEstimate heatBath = HeatBathMonteCarlo(settings).price(asian, MARKET, MODEL);
+    const CorrelatedEstimate metropolis = MetropolisMonteCarlo().price(asian, MARKET, MODEL).price;
+    check(heatBath.autocorrelationTime < 0.6 * metropolis.autocorrelationTime,
+          "heat bath memory is " + std::to_string(heatBath.autocorrelationTime) +
+              " sweeps, Metropolis " + std::to_string(metropolis.autocorrelationTime));
+}
+
+void testHeatBathSettings() {
+    const AsianOption asian(100.0, 1.0, OptionType::Call, 4);
+    auto run = [&](std::mt19937::result_type seed) {
+        return HeatBathMonteCarlo(chainSettings(1000, seed)).price(asian, MARKET, MODEL).mean;
+    };
+    check(run(7) == run(7), "heat bath repeats with the same seed");
+    check(run(7) != run(8), "heat bath differs with another seed");
+
+    // Without volatility there is only one path, so the answer has no error.
+    const CorrelatedEstimate certain =
+        HeatBathMonteCarlo(chainSettings(100, 1)).price(asian, MARKET, {0.0});
+    const Estimate direct = PathMonteCarlo(100).price(asian, MARKET, {0.0});
+    checkNear(certain.mean, direct.mean, 1e-9, "heat bath at zero volatility");
+    checkNear(certain.standardError, 0.0, 1e-9, "heat bath at zero volatility has no error");
+
+    bool threw = false;
+    try {
+        HeatBathMonteCarlo(chainSettings(1, 1)).price(asian, MARKET, MODEL);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    check(threw, "heat bath rejects a single sweep");
 }
 
 // Price at a known volatility, then ask the solver to recover it.
@@ -539,9 +597,12 @@ int main() {
     testPathMonteCarloRejectsBadInput();
     testAutocorrelationTime();
     testMetropolisMatchesExactPrices();
-    testMetropolisPathDistribution();
+    testHeatBathMatchesExactPrices();
+    testChainPathDistributions();
     testMetropolisErrorBarIsHonest();
     testMetropolisSettings();
+    testHeatBathForgetsFaster();
+    testHeatBathSettings();
     testImpliedVolatilityRoundTrip();
     testImpliedVolatilityRejectsBadInput();
     testOptionChain();

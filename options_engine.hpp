@@ -207,7 +207,9 @@ public:
         mean /= n;
  
         const double variance = autocovariance(mean, 0);
-        if (variance == 0.0) return {mean, 0.0, 0.0, n}; // every sample is the same
+        // Equal samples can still show a tiny variance, from rounding in the mean.
+        const double rounding = 1e-12 * mean;
+        if (variance <= rounding * rounding) return {mean, 0.0, 0.0, n};
  
         // Distant samples add only noise to the sum, so stop once the lag is
         // several times longer than the memory measured so far.
@@ -542,13 +544,83 @@ private:
 };
  
 // ----------------------------------------------------------------------------
-// MetropolisMonteCarlo — prices any PathContract with MetropolisPathSampler.
+// HeatBathPathSampler — redraws one point at a time from its exact distribution,
+// with the rest of the path frozen. Nothing is proposed, so nothing is rejected.
+// A point between two neighbours is normal, with
+//   mean = halfway between them,  spread = diffusion / sqrt(2)
+// The drift cancels, because it pushes equally from both sides.
 // ----------------------------------------------------------------------------
-struct MetropolisSettings {
+class HeatBathPathSampler {
+public:
+    using Seed = std::mt19937::result_type;
+ 
+    HeatBathPathSampler(const Market& market, const BlackScholesModel& model, double expiry,
+                        int steps, Seed seed)
+        : spot_(market.spot), step_(market, model, expiry, steps), generator_(seed),
+          logPath_(static_cast<std::size_t>(steps) + 1), path_(static_cast<std::size_t>(steps)) {
+        for (std::size_t i = 1; i < logPath_.size(); ++i) {
+            logPath_[i] = logPath_[i - 1] + step_.drift;
+        }
+    }
+ 
+    // One sweep: redraw every point once. The returned path is overwritten by
+    // the next call.
+    const std::vector<double>& next() {
+        for (std::size_t i = 1; i < logPath_.size(); ++i) redraw(i);
+        for (std::size_t i = 0; i < path_.size(); ++i) {
+            path_[i] = spot_ * std::exp(logPath_[i + 1]);
+        }
+        return path_;
+    }
+ 
+private:
+    double spot_;
+    LogPriceStep step_;
+    std::mt19937 generator_;
+    std::normal_distribution<double> normal_{0.0, 1.0};
+    std::vector<double> logPath_; // log(price / spot); entry 0 is today and never moves
+    std::vector<double> path_;
+ 
+    void redraw(std::size_t i) {
+        double mean = logPath_[i - 1] + step_.drift;
+        double spread = step_.diffusion;
+        if (i + 1 < logPath_.size()) { // every point but the last has a right neighbour
+            mean = 0.5 * (logPath_[i - 1] + logPath_[i + 1]);
+            spread = step_.diffusion / std::sqrt(2.0);
+        }
+        logPath_[i] = mean + spread * normal_(generator_);
+    }
+};
+ 
+// ----------------------------------------------------------------------------
+// Pricing with a Markov chain. The estimator is the same for every sampler:
+// discard the burn-in, then average the discounted payoffs.
+// ----------------------------------------------------------------------------
+struct ChainSettings {
     int sweeps = 200000;
     int burnIn = 5000; // first sweeps to discard, while the start is forgotten
+    std::mt19937::result_type seed = MonteCarloEngine::DEFAULT_SEED;
+};
+ 
+template <typename Sampler>
+CorrelatedEstimate averageOverChain(Sampler& sampler, const PathContract& contract,
+                                    const Market& market, const ChainSettings& settings) {
+    if (settings.sweeps < 2 || settings.burnIn < 0) {
+        throw std::invalid_argument("A Markov chain needs at least 2 sweeps and burnIn >= 0");
+    }
+    for (int i = 0; i < settings.burnIn; ++i) sampler.next();
+ 
+    const double df = std::exp(-market.rate * contract.expiry());
+    CorrelatedSampleStatistics payoffs;
+    for (int i = 0; i < settings.sweeps; ++i) {
+        // A sweep that changed nothing still counts as a sample.
+        payoffs.add(df * contract.payoff(sampler.next()));
+    }
+    return payoffs.estimate();
+}
+ 
+struct MetropolisSettings : ChainSettings {
     double moveSize = 2.5;
-    MetropolisPathSampler::Seed seed = MonteCarloEngine::DEFAULT_SEED;
 };
  
 struct MetropolisResult {
@@ -559,30 +631,34 @@ struct MetropolisResult {
 class MetropolisMonteCarlo {
 public:
     explicit MetropolisMonteCarlo(const MetropolisSettings& settings = MetropolisSettings())
-        : settings_(settings) {
-        if (settings.sweeps < 2 || settings.burnIn < 0) {
-            throw std::invalid_argument(
-                "MetropolisMonteCarlo needs at least 2 sweeps and burnIn >= 0");
-        }
-    }
+        : settings_(settings) {}
  
     MetropolisResult price(const PathContract& contract, const Market& market,
                            const BlackScholesModel& model) const {
         MetropolisPathSampler sampler(market, model, contract.expiry(), contract.steps(),
                                       settings_.moveSize, settings_.seed);
-        for (int i = 0; i < settings_.burnIn; ++i) sampler.next();
- 
-        const double df = std::exp(-market.rate * contract.expiry());
-        CorrelatedSampleStatistics payoffs;
-        for (int i = 0; i < settings_.sweeps; ++i) {
-            // A rejected move leaves the point where it was, and the path still counts.
-            payoffs.add(df * contract.payoff(sampler.next()));
-        }
-        return {payoffs.estimate(), sampler.acceptanceRate()};
+        const CorrelatedEstimate price = averageOverChain(sampler, contract, market, settings_);
+        return {price, sampler.acceptanceRate()};
     }
  
 private:
     MetropolisSettings settings_;
+};
+ 
+class HeatBathMonteCarlo {
+public:
+    explicit HeatBathMonteCarlo(const ChainSettings& settings = ChainSettings())
+        : settings_(settings) {}
+ 
+    CorrelatedEstimate price(const PathContract& contract, const Market& market,
+                             const BlackScholesModel& model) const {
+        HeatBathPathSampler sampler(market, model, contract.expiry(), contract.steps(),
+                                    settings_.seed);
+        return averageOverChain(sampler, contract, market, settings_);
+    }
+ 
+private:
+    ChainSettings settings_;
 };
  
 // ----------------------------------------------------------------------------
