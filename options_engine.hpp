@@ -182,6 +182,61 @@ private:
 };
  
 // ----------------------------------------------------------------------------
+// The estimator for samples that remember each other, as in a Markov chain.
+// The autocorrelation time tau adds up how strongly a sample still resembles
+// the ones before it. The error is then larger than for independent samples:
+//   standard error = s / sqrt(N) * sqrt(1 + 2 tau)
+// ----------------------------------------------------------------------------
+struct CorrelatedEstimate {
+    double mean;
+    double standardError;       // NaN if the run is too short to measure tau
+    double autocorrelationTime; // in samples; 0 for independent samples
+    double effectiveSamples;    // independent samples that would be as good
+};
+ 
+class CorrelatedSampleStatistics {
+public:
+    void add(double sample) { samples_.push_back(sample); }
+ 
+    // Needs at least 2 samples.
+    CorrelatedEstimate estimate() const {
+        const std::size_t count = samples_.size();
+        const double n = static_cast<double>(count);
+        double mean = 0.0;
+        for (double sample : samples_) mean += sample;
+        mean /= n;
+ 
+        const double variance = autocovariance(mean, 0);
+        if (variance == 0.0) return {mean, 0.0, 0.0, n}; // every sample is the same
+ 
+        // Distant samples add only noise to the sum, so stop once the lag is
+        // several times longer than the memory measured so far.
+        double tau = 0.0;
+        for (std::size_t lag = 1; lag < count / 2; ++lag) {
+            tau += autocovariance(mean, lag) / variance;
+            if (static_cast<double>(lag) >= 6.0 * (tau + 0.5)) {
+                const double inflation = std::max(1.0 + 2.0 * tau, 1.0 / n);
+                return {mean, std::sqrt(variance / n * inflation), tau, n / inflation};
+            }
+        }
+        const double unknown = std::nan("");
+        return {mean, unknown, unknown, unknown};
+    }
+ 
+private:
+    std::vector<double> samples_;
+ 
+    double autocovariance(double mean, std::size_t lag) const {
+        double sum = 0.0;
+        const std::size_t pairs = samples_.size() - lag;
+        for (std::size_t i = 0; i < pairs; ++i) {
+            sum += (samples_[i] - mean) * (samples_[i + lag] - mean);
+        }
+        return sum / static_cast<double>(pairs);
+    }
+};
+ 
+// ----------------------------------------------------------------------------
 // MonteCarloEngine — averages the discounted payoff over random final prices.
 // The random shocks depend only on the seed and the number of simulations, so:
 //   - the same engine and inputs always give the same result, and
@@ -324,6 +379,26 @@ private:
 };
  
 // ----------------------------------------------------------------------------
+// One step of the log price in the Black-Scholes model: a normal number with
+// this mean (drift) and standard deviation (diffusion). Both samplers use it.
+// ----------------------------------------------------------------------------
+struct LogPriceStep {
+    double drift;
+    double diffusion;
+ 
+    LogPriceStep(const Market& market, const BlackScholesModel& model, double expiry, int steps) {
+        if (!(market.spot > 0.0) || !(model.volatility >= 0.0) || !(expiry > 0.0) || steps < 1) {
+            throw std::invalid_argument(
+                "A path needs spot > 0, volatility >= 0, expiry > 0 and at least 1 step");
+        }
+        const double dt = expiry / steps;
+        const double sigma = model.volatility;
+        drift = (market.rate - market.dividendYield - 0.5 * sigma * sigma) * dt;
+        diffusion = sigma * std::sqrt(dt);
+    }
+};
+ 
+// ----------------------------------------------------------------------------
 // PathSampler — draws independent price paths for the Black-Scholes model.
 // The log price is a random walk with drift, like a diffusing particle:
 //   x(i+1) = x(i) + (r - q - sigma^2 / 2) dt + sigma sqrt(dt) z(i)
@@ -335,23 +410,14 @@ public:
  
     PathSampler(const Market& market, const BlackScholesModel& model, double expiry, int steps,
                 Seed seed)
-        : spot_(market.spot), generator_(seed) {
-        if (!(market.spot > 0.0) || !(model.volatility >= 0.0) || !(expiry > 0.0) || steps < 1) {
-            throw std::invalid_argument(
-                "PathSampler needs spot > 0, volatility >= 0, expiry > 0 and at least 1 step");
-        }
-        const double dt = expiry / steps;
-        const double sigma = model.volatility;
-        drift_ = (market.rate - market.dividendYield - 0.5 * sigma * sigma) * dt;
-        diffusion_ = sigma * std::sqrt(dt);
-        path_.resize(static_cast<std::size_t>(steps));
-    }
+        : spot_(market.spot), step_(market, model, expiry, steps), generator_(seed),
+          path_(static_cast<std::size_t>(steps)) {}
  
     // The returned path is overwritten by the next call.
     const std::vector<double>& next() {
         double x = 0.0; // log of (price / spot)
         for (double& price : path_) {
-            x += drift_ + diffusion_ * normal_(generator_);
+            x += step_.drift + step_.diffusion * normal_(generator_);
             price = spot_ * std::exp(x);
         }
         return path_;
@@ -359,8 +425,7 @@ public:
  
 private:
     double spot_;
-    double drift_ = 0.0;
-    double diffusion_ = 0.0;
+    LogPriceStep step_;
     std::mt19937 generator_;
     std::normal_distribution<double> normal_{0.0, 1.0};
     std::vector<double> path_;
@@ -395,6 +460,129 @@ public:
 private:
     int numPaths_;
     Seed seed_;
+};
+ 
+// ----------------------------------------------------------------------------
+// MetropolisPathSampler — visits likely paths by changing one path a little at
+// a time. A path is likely when its action is small:
+//   A = sum over steps of (change in log price - drift)^2 / (2 diffusion^2)
+// A move that lowers A is accepted; one that raises it is accepted with
+// probability exp(-increase). This obeys detailed balance, so after a burn-in
+// the paths follow the same distribution as PathSampler. They are not
+// independent: each path is a small change to the one before.
+// ----------------------------------------------------------------------------
+class MetropolisPathSampler {
+public:
+    using Seed = std::mt19937::result_type;
+ 
+    // moveSize is the largest move, in units of the spread of one step.
+    MetropolisPathSampler(const Market& market, const BlackScholesModel& model, double expiry,
+                          int steps, double moveSize, Seed seed)
+        : spot_(market.spot), step_(market, model, expiry, steps),
+          maxMove_(moveSize * step_.diffusion), generator_(seed),
+          logPath_(static_cast<std::size_t>(steps) + 1), path_(static_cast<std::size_t>(steps)) {
+        if (!(maxMove_ > 0.0)) {
+            throw std::invalid_argument(
+                "MetropolisPathSampler needs volatility > 0 and moveSize > 0");
+        }
+        // Start from the most likely path: drift only, no random kicks.
+        for (std::size_t i = 1; i < logPath_.size(); ++i) {
+            logPath_[i] = logPath_[i - 1] + step_.drift;
+        }
+    }
+ 
+    // One sweep: try to move every point once. The returned path is
+    // overwritten by the next call.
+    const std::vector<double>& next() {
+        for (std::size_t i = 1; i < logPath_.size(); ++i) tryToMove(i);
+        for (std::size_t i = 0; i < path_.size(); ++i) {
+            path_[i] = spot_ * std::exp(logPath_[i + 1]);
+        }
+        return path_;
+    }
+ 
+    double acceptanceRate() const {
+        return tried_ == 0 ? 0.0 : static_cast<double>(accepted_) / static_cast<double>(tried_);
+    }
+ 
+private:
+    double spot_;
+    LogPriceStep step_;
+    double maxMove_;
+    std::mt19937 generator_;
+    std::uniform_real_distribution<double> uniform_{0.0, 1.0};
+    std::vector<double> logPath_; // log(price / spot); entry 0 is today and never moves
+    std::vector<double> path_;
+    long long tried_ = 0;
+    long long accepted_ = 0;
+ 
+    // The part of the action that belongs to one step of the path.
+    double action(double from, double to) const {
+        const double kick = (to - from - step_.drift) / step_.diffusion;
+        return 0.5 * kick * kick;
+    }
+ 
+    void tryToMove(std::size_t i) {
+        const double current = logPath_[i];
+        const double proposed = current + maxMove_ * (2.0 * uniform_(generator_) - 1.0);
+ 
+        // Only the steps that touch this point change. The last point has no
+        // step after it.
+        double change = action(logPath_[i - 1], proposed) - action(logPath_[i - 1], current);
+        if (i + 1 < logPath_.size()) {
+            change += action(proposed, logPath_[i + 1]) - action(current, logPath_[i + 1]);
+        }
+ 
+        ++tried_;
+        if (change <= 0.0 || uniform_(generator_) < std::exp(-change)) {
+            logPath_[i] = proposed;
+            ++accepted_;
+        }
+    }
+};
+ 
+// ----------------------------------------------------------------------------
+// MetropolisMonteCarlo — prices any PathContract with MetropolisPathSampler.
+// ----------------------------------------------------------------------------
+struct MetropolisSettings {
+    int sweeps = 200000;
+    int burnIn = 5000; // first sweeps to discard, while the start is forgotten
+    double moveSize = 2.5;
+    MetropolisPathSampler::Seed seed = MonteCarloEngine::DEFAULT_SEED;
+};
+ 
+struct MetropolisResult {
+    CorrelatedEstimate price;
+    double acceptanceRate;
+};
+ 
+class MetropolisMonteCarlo {
+public:
+    explicit MetropolisMonteCarlo(const MetropolisSettings& settings = MetropolisSettings())
+        : settings_(settings) {
+        if (settings.sweeps < 2 || settings.burnIn < 0) {
+            throw std::invalid_argument(
+                "MetropolisMonteCarlo needs at least 2 sweeps and burnIn >= 0");
+        }
+    }
+ 
+    MetropolisResult price(const PathContract& contract, const Market& market,
+                           const BlackScholesModel& model) const {
+        MetropolisPathSampler sampler(market, model, contract.expiry(), contract.steps(),
+                                      settings_.moveSize, settings_.seed);
+        for (int i = 0; i < settings_.burnIn; ++i) sampler.next();
+ 
+        const double df = std::exp(-market.rate * contract.expiry());
+        CorrelatedSampleStatistics payoffs;
+        for (int i = 0; i < settings_.sweeps; ++i) {
+            // A rejected move leaves the point where it was, and the path still counts.
+            payoffs.add(df * contract.payoff(sampler.next()));
+        }
+        return {payoffs.estimate(), sampler.acceptanceRate()};
+    }
+ 
+private:
+    MetropolisSettings settings_;
 };
  
 // ----------------------------------------------------------------------------

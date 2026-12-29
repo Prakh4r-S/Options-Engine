@@ -83,5 +83,14 @@ int main() {
     std::cout << "  Geometric average: " << fmt(geometricPrice.mean) << " +/- "
               << fmt(geometricPrice.standardError) << "  (exact 5.9402)\n";
  
+    std::cout << "\n-- The same Asian call with Metropolis (200000 sweeps) --\n";
+    MetropolisResult metropolis = MetropolisMonteCarlo().price(asian, market, model);
+    std::cout << "  Ordinary average:  " << fmt(metropolis.price.mean) << " +/- "
+              << fmt(metropolis.price.standardError) << "\n"
+              << "  Moves accepted: " << fmt(metropolis.acceptanceRate * 100, 0) << "%"
+              << "  Autocorrelation time: " << fmt(metropolis.price.autocorrelationTime, 0)
+              << " sweeps  Worth " << fmt(metropolis.price.effectiveSamples, 0)
+              << " independent paths\n";
+ 
     return 0;
 }
