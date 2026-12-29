@@ -593,12 +593,130 @@ private:
 };
  
 // ----------------------------------------------------------------------------
+// SpringChain — the price path as a mechanical system: beads joined by springs.
+// Bead i sits at the path's log price at date i, with the drift taken out and
+// measured in units of the spread of one step. The action is then the energy
+// stored in the springs, with no market numbers left in it:
+//   A = sum of (stretch of each spring)^2 / 2
+// Bead 0 is today's price and never moves. The last bead has one spring only.
+// ----------------------------------------------------------------------------
+struct SpringChain {
+    std::vector<double> position;
+    std::vector<double> momentum;
+ 
+    explicit SpringChain(int beads)
+        : position(static_cast<std::size_t>(beads) + 1, 0.0),
+          momentum(static_cast<std::size_t>(beads) + 1, 0.0) {}
+ 
+    // H = kinetic energy + action. Exact motion would never change it.
+    double energy() const {
+        double sum = 0.0;
+        for (std::size_t i = 1; i < position.size(); ++i) {
+            const double stretch = position[i] - position[i - 1];
+            sum += 0.5 * momentum[i] * momentum[i] + 0.5 * stretch * stretch;
+        }
+        return sum;
+    }
+ 
+    // Newton's laws in small time steps: half a kick, a full move, half a kick.
+    void leapfrog(double timeStep, int count) {
+        for (int n = 0; n < count; ++n) {
+            kick(0.5 * timeStep);
+            for (std::size_t i = 1; i < position.size(); ++i) {
+                position[i] += timeStep * momentum[i];
+            }
+            kick(0.5 * timeStep);
+        }
+    }
+ 
+private:
+    // The force on a bead is minus the slope of the action: the pull of its springs.
+    void kick(double time) {
+        for (std::size_t i = 1; i < position.size(); ++i) {
+            double force = position[i - 1] - position[i];
+            if (i + 1 < position.size()) force += position[i + 1] - position[i];
+            momentum[i] += time * force;
+        }
+    }
+};
+ 
+// ----------------------------------------------------------------------------
+// HamiltonianPathSampler — moves the whole path at once. Every bead gets a random
+// kick, the chain moves by Newton's laws, and the result is accepted with
+// probability exp(-increase in energy). Leapfrog is reversible and preserves
+// volume, so this obeys detailed balance.
+// ----------------------------------------------------------------------------
+class HamiltonianPathSampler {
+public:
+    using Seed = std::mt19937::result_type;
+ 
+    // timeStep must be below 1, or the fastest springs can become unstable.
+    // averageTime is how long the chain moves in one update, on average.
+    HamiltonianPathSampler(const Market& market, const BlackScholesModel& model, double expiry,
+                           int steps, double timeStep, double averageTime, Seed seed)
+        : spot_(market.spot), step_(market, model, expiry, steps), timeStep_(timeStep),
+          averageTime_(averageTime), generator_(seed), chain_(steps),
+          path_(static_cast<std::size_t>(steps)) {
+        if (!(timeStep > 0.0 && timeStep < 1.0) || !(averageTime > 0.0)) {
+            throw std::invalid_argument(
+                "HamiltonianPathSampler needs a time step between 0 and 1 and averageTime > 0");
+        }
+    }
+ 
+    // One update of the whole path. The returned path is overwritten by the
+    // next call.
+    const std::vector<double>& next() {
+        for (std::size_t i = 1; i < chain_.momentum.size(); ++i) {
+            chain_.momentum[i] = normal_(generator_);
+        }
+        const std::vector<double> before = chain_.position;
+        const double energyBefore = chain_.energy();
+ 
+        // The time must be random. With a fixed time, a swing that returns to
+        // its start in exactly that time would never change.
+        const double time = 2.0 * averageTime_ * uniform_(generator_);
+        chain_.leapfrog(timeStep_, std::max(1, static_cast<int>(std::lround(time / timeStep_))));
+ 
+        const double increase = chain_.energy() - energyBefore;
+        ++tried_;
+        if (increase <= 0.0 || uniform_(generator_) < std::exp(-increase)) {
+            ++accepted_;
+        } else {
+            chain_.position = before;
+        }
+ 
+        for (std::size_t i = 0; i < path_.size(); ++i) {
+            const double steps = static_cast<double>(i + 1);
+            path_[i] = spot_ * std::exp(steps * step_.drift + step_.diffusion * chain_.position[i + 1]);
+        }
+        return path_;
+    }
+ 
+    double acceptanceRate() const {
+        return tried_ == 0 ? 0.0 : static_cast<double>(accepted_) / static_cast<double>(tried_);
+    }
+ 
+private:
+    double spot_;
+    LogPriceStep step_;
+    double timeStep_;
+    double averageTime_;
+    std::mt19937 generator_;
+    std::normal_distribution<double> normal_{0.0, 1.0};
+    std::uniform_real_distribution<double> uniform_{0.0, 1.0};
+    SpringChain chain_;
+    std::vector<double> path_;
+    long long tried_ = 0;
+    long long accepted_ = 0;
+};
+ 
+// ----------------------------------------------------------------------------
 // Pricing with a Markov chain. The estimator is the same for every sampler:
 // discard the burn-in, then average the discounted payoffs.
 // ----------------------------------------------------------------------------
 struct ChainSettings {
-    int sweeps = 200000;
-    int burnIn = 5000; // first sweeps to discard, while the start is forgotten
+    int sweeps = 200000; // updates of the whole path
+    int burnIn = 5000;   // first sweeps to discard, while the start is forgotten
     std::mt19937::result_type seed = MonteCarloEngine::DEFAULT_SEED;
 };
  
@@ -623,7 +741,8 @@ struct MetropolisSettings : ChainSettings {
     double moveSize = 2.5;
 };
  
-struct MetropolisResult {
+// For samplers that can reject a move.
+struct ChainResult {
     CorrelatedEstimate price;
     double acceptanceRate;
 };
@@ -633,8 +752,8 @@ public:
     explicit MetropolisMonteCarlo(const MetropolisSettings& settings = MetropolisSettings())
         : settings_(settings) {}
  
-    MetropolisResult price(const PathContract& contract, const Market& market,
-                           const BlackScholesModel& model) const {
+    ChainResult price(const PathContract& contract, const Market& market,
+                      const BlackScholesModel& model) const {
         MetropolisPathSampler sampler(market, model, contract.expiry(), contract.steps(),
                                       settings_.moveSize, settings_.seed);
         const CorrelatedEstimate price = averageOverChain(sampler, contract, market, settings_);
@@ -659,6 +778,29 @@ public:
  
 private:
     ChainSettings settings_;
+};
+ 
+struct HamiltonianSettings : ChainSettings {
+    double timeStep = 0.5;
+    double timePerDate = 1.0; // a longer path swings more slowly, so it needs more time
+};
+ 
+class HamiltonianMonteCarlo {
+public:
+    explicit HamiltonianMonteCarlo(const HamiltonianSettings& settings = HamiltonianSettings())
+        : settings_(settings) {}
+ 
+    ChainResult price(const PathContract& contract, const Market& market,
+                      const BlackScholesModel& model) const {
+        HamiltonianPathSampler sampler(market, model, contract.expiry(), contract.steps(),
+                                       settings_.timeStep, settings_.timePerDate * contract.steps(),
+                                       settings_.seed);
+        const CorrelatedEstimate price = averageOverChain(sampler, contract, market, settings_);
+        return {price, sampler.acceptanceRate()};
+    }
+ 
+private:
+    HamiltonianSettings settings_;
 };
  
 // ----------------------------------------------------------------------------

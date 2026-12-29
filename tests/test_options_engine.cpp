@@ -405,6 +405,16 @@ void testHeatBathMatchesExactPrices() {
 
 // The spread of the paths themselves, not only of a payoff: each step must have
 // the right mean and variance, and steps must not influence each other.
+void testHamiltonianMatchesExactPrices() {
+    HamiltonianSettings settings;
+    settings.sweeps = 100000;
+    const HamiltonianMonteCarlo hamiltonian(settings);
+    checkChainMatchesExactPrices("Hamiltonian",
+                                 [&](const PathContract& contract, const Market& market) {
+                                     return hamiltonian.price(contract, market, MODEL).price;
+                                 });
+}
+
 template <typename Sampler>
 void checkPathDistribution(const std::string& method, Sampler sampler) {
     for (int i = 0; i < 1000; ++i) sampler.next();
@@ -431,6 +441,8 @@ void checkPathDistribution(const std::string& method, Sampler sampler) {
 void testChainPathDistributions() {
     checkPathDistribution("Metropolis", MetropolisPathSampler(MARKET, MODEL, 1.0, 2, 2.5, 3));
     checkPathDistribution("Heat bath", HeatBathPathSampler(MARKET, MODEL, 1.0, 2, 3));
+    checkPathDistribution("Hamiltonian",
+                          HamiltonianPathSampler(MARKET, MODEL, 1.0, 2, 0.5, 2.0, 3));
 }
 
 // The corrected 95% range should hold the exact price in most runs. The range
@@ -513,6 +525,102 @@ void testHeatBathSettings() {
         threw = true;
     }
     check(threw, "heat bath rejects a single sweep");
+}
+
+SpringChain randomChain(int beads, std::mt19937& generator) {
+    std::normal_distribution<double> normal(0.0, 1.0);
+    SpringChain chain(beads);
+    for (int i = 1; i <= beads; ++i) {
+        chain.position[i] = chain.position[i - 1] + normal(generator);
+        chain.momentum[i] = normal(generator);
+    }
+    return chain;
+}
+
+// Detailed balance needs motion that can be undone: flip the momenta, run for
+// the same time, and the chain must be back where it began.
+void testLeapfrogIsReversible() {
+    std::mt19937 generator(5);
+    const SpringChain start = randomChain(12, generator);
+    SpringChain chain = start;
+    chain.leapfrog(0.5, 40);
+    check(std::fabs(chain.position[12] - start.position[12]) > 0.01, "leapfrog moves the chain");
+    for (double& momentum : chain.momentum) momentum = -momentum;
+    chain.leapfrog(0.5, 40);
+    for (int i = 0; i <= 12; ++i) {
+        checkNear(chain.position[i], start.position[i], 1e-9, "leapfrog returns to its start");
+        checkNear(chain.momentum[i], -start.momentum[i], 1e-9, "leapfrog reverses its momenta");
+    }
+}
+
+// Leapfrog is a second-order method: half the time step, a quarter of the error.
+void testLeapfrogEnergyError() {
+    auto energyError = [](double timeStep, int count) {
+        std::mt19937 generator(6);
+        double sum = 0.0;
+        const int runs = 200;
+        for (int run = 0; run < runs; ++run) {
+            SpringChain chain = randomChain(12, generator);
+            const double before = chain.energy();
+            chain.leapfrog(timeStep, count);
+            const double error = chain.energy() - before;
+            sum += error * error;
+        }
+        return std::sqrt(sum / runs);
+    };
+    const double coarse = energyError(0.2, 50);
+    const double fine = energyError(0.1, 100);
+    check(coarse < 0.3, "energy error is small: " + std::to_string(coarse));
+    checkNear(coarse / fine, 4.0, 0.6, "energy error falls with the square of the time step");
+}
+
+// The point of moving the whole path: hardly any memory, even on longer paths.
+void testHamiltonianForgetsFast() {
+    HamiltonianSettings settings;
+    settings.sweeps = 50000;
+    for (int dates : {12, 24}) {
+        const AsianOption asian(100.0, 1.0, OptionType::Call, dates);
+        const ChainResult result = HamiltonianMonteCarlo(settings).price(asian, MARKET, MODEL);
+        const std::string name = " with " + std::to_string(dates) + " dates";
+        check(result.price.autocorrelationTime < 2.0,
+              "Hamiltonian memory is " + std::to_string(result.price.autocorrelationTime) + name);
+        check(result.acceptanceRate > 0.6 && result.acceptanceRate < 1.0,
+              "Hamiltonian acceptance is " + std::to_string(result.acceptanceRate) + name);
+    }
+}
+
+void testHamiltonianSettings() {
+    const AsianOption asian(100.0, 1.0, OptionType::Call, 4);
+    auto run = [&](HamiltonianPathSampler::Seed seed, double timeStep, double timePerDate,
+                   double volatility) {
+        HamiltonianSettings settings;
+        settings.sweeps = 1000;
+        settings.burnIn = 100;
+        settings.seed = seed;
+        settings.timeStep = timeStep;
+        settings.timePerDate = timePerDate;
+        return HamiltonianMonteCarlo(settings).price(asian, MARKET, {volatility}).price;
+    };
+    check(run(7, 0.5, 1.0, 0.2).mean == run(7, 0.5, 1.0, 0.2).mean,
+          "Hamiltonian repeats with the same seed");
+    check(run(7, 0.5, 1.0, 0.2).mean != run(8, 0.5, 1.0, 0.2).mean,
+          "Hamiltonian differs with another seed");
+
+    const Estimate direct = PathMonteCarlo(100).price(asian, MARKET, {0.0});
+    checkNear(run(7, 0.5, 1.0, 0.0).mean, direct.mean, 1e-9, "Hamiltonian at zero volatility");
+
+    auto rejects = [&](double timeStep, double timePerDate, const std::string& what) {
+        bool threw = false;
+        try {
+            run(7, timeStep, timePerDate, 0.2);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        check(threw, "Hamiltonian rejects " + what);
+    };
+    rejects(0.0, 1.0, "a zero time step");
+    rejects(1.0, 1.0, "an unstable time step");
+    rejects(0.5, 0.0, "a zero running time");
 }
 
 // Price at a known volatility, then ask the solver to recover it.
@@ -598,11 +706,16 @@ int main() {
     testAutocorrelationTime();
     testMetropolisMatchesExactPrices();
     testHeatBathMatchesExactPrices();
+    testHamiltonianMatchesExactPrices();
     testChainPathDistributions();
     testMetropolisErrorBarIsHonest();
     testMetropolisSettings();
     testHeatBathForgetsFaster();
     testHeatBathSettings();
+    testLeapfrogIsReversible();
+    testLeapfrogEnergyError();
+    testHamiltonianForgetsFast();
+    testHamiltonianSettings();
     testImpliedVolatilityRoundTrip();
     testImpliedVolatilityRejectsBadInput();
     testOptionChain();
